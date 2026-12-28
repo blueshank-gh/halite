@@ -1,0 +1,110 @@
+schema = 1
+
+[recipe]
+name = "halite"
+kind = "extension"
+version = "0.1.0-pre"
+description = "Halite storage runtime for Lua (filesystem streams and mapping, pipes, hash, compression, archives, key-value store, SQLite, codecs, and optional libsodium)"
+license = "Apache-2.0"
+module = "halite"
+entry_symbol = "luaopen_halite"
+abi_contract = 1
+
+[source]
+kind = "repo"
+
+[lua]
+families = ["5.1", "5.2", "5.3", "5.4", "5.5", "luajit", "luau"]
+dynamic = true
+
+[build]
+backend = "cmake"
+object = true
+static_runtime = true
+
+[build.cmake]
+target = "halite_vjit"
+
+[build.cmake.target_by_lua]
+"5.1" = "halite_v51"
+"5.2" = "halite_v52"
+"5.3" = "halite_v53"
+"5.4" = "halite_v54"
+"5.5" = "halite_v55"
+luajit = "halite_vjit"
+luau = "halite_vluau"
+
+[features.static-stdlib]
+description = "Link the GNU C++ runtime and libgcc statically"
+default = true
+
+[features.static-stdlib.cmake]
+option = "HALITE_STATIC_STDLIB"
+value = "ON"
+
+[features.sqlite]
+description = "Build the halite.sqlite module"
+default = true
+
+[features.sqlite.cmake]
+option = "HALITE_ENABLE_SQLITE"
+value = "ON"
+
+[features.static-deps]
+description = "Prefer static native dependencies"
+default = true
+
+[features.static-deps.cmake]
+option = "HALITE_STATIC_DEPS"
+value = "ON"
+
+[features.sodium]
+description = "Enable halite.sodium through libsodium"
+default = true
+
+[features.sodium.cmake]
+option = "HALITE_ENABLE_SODIUM"
+value = "ON"
+
+[features.zlib]
+description = "Enable gzip, zlib, and zip deflate through zlib"
+default = true
+
+[features.zlib.cmake]
+option = "HALITE_ENABLE_ZLIB"
+value = "ON"
+
+[features.zstd]
+description = "Enable Zstandard compression through libzstd"
+default = true
+
+[features.zstd.cmake]
+option = "HALITE_ENABLE_ZSTD"
+value = "ON"
+
+[features.brotli]
+description = "Enable Brotli compression through libbrotli"
+default = true
+
+[features.brotli.cmake]
+option = "HALITE_ENABLE_BROTLI"
+value = "ON"
+
+[native_dependencies.libsodium]
+version = ">=1.0.0, <2.0.0"
+feature = "sodium"
+
+[native_dependencies.zlib]
+version = ">=1.2.0, <2.0.0"
+feature = "zlib"
+
+[native_dependencies.zstd]
+version = ">=1.5.0, <2.0.0"
+feature = "zstd"
+
+[native_dependencies.brotli]
+version = ">=1.0.0, <2.0.0"
+feature = "brotli"
+
+[notices]
+files = ["LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md"]

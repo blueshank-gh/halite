@@ -1,0 +1,1416 @@
+name: ci
+
+on:
+  push:
+    branches:
+      - "**"
+    tags:
+      - "v*"
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      variants:
+        description: "Build variants"
+        type: choice
+        options:
+          - all
+          - baseline
+        default: all
+  workflow_call:
+    inputs:
+      variants:
+        description: "Build variants"
+        type: string
+        default: baseline
+    outputs:
+      version:
+        description: "halite version built by this workflow"
+        value: ${{ jobs.package.outputs.version }}
+
+permissions:
+  contents: read
+
+env:
+  VCPKG_CACHE_VERSION: "3"
+  VCPKG_COMMIT: "0cd8f102740ded67d1f23db399054666f3b95c90"
+  COMPILER_CACHE_VERSION: "1"
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  changes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      code: ${{ steps.detect.outputs.code }}
+      format: ${{ steps.detect.outputs.format }}
+      reason: ${{ steps.detect.outputs.reason }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Detect changes
+        id: detect
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_VARIANTS: ${{ inputs.variants }}
+          HEAD_SHA: ${{ github.sha }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_AFTER: ${{ github.event.after }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          set -euo pipefail
+          code=false
+          format=false
+          reason="non-code change"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] || [ -n "$INPUT_VARIANTS" ]; then
+            code=true
+            format=true
+            reason="manual or called run"
+          elif [ "$EVENT_NAME" = "push" ] && [ "$PUSH_AFTER" = "0000000000000000000000000000000000000000" ]; then
+            reason="ref deletion"
+          elif [ "$EVENT_NAME" = "push" ] && [ "$REF_TYPE" = "tag" ]; then
+            code=true
+            format=true
+            reason="release tag"
+          else
+            files=""
+            classify=true
+            if [ "$EVENT_NAME" = "pull_request" ]; then
+              if ! files=$(git diff --name-only "$PR_BASE...$HEAD_SHA" 2>/dev/null); then
+                classify=false
+                reason="pull request diff unavailable"
+              fi
+            elif [ "$EVENT_NAME" = "push" ]; then
+              if [ "$PUSH_BEFORE" = "0000000000000000000000000000000000000000" ]; then
+                classify=false
+                reason="new branch"
+              elif ! git cat-file -e "$PUSH_BEFORE^{commit}" 2>/dev/null; then
+                classify=false
+                reason="push before commit unavailable"
+              elif ! files=$(git diff --name-only "$PUSH_BEFORE" "$PUSH_AFTER" 2>/dev/null); then
+                classify=false
+                reason="push diff unavailable"
+              fi
+            else
+              classify=false
+              reason="unknown event"
+            fi
+            if [ "$classify" = "true" ]; then
+              while IFS= read -r file; do
+                [ -n "$file" ] || continue
+                case "$file" in
+                  src/*|tests/*|third_party/*|cmake/*|CMakeLists.txt|CMakePresets.json|.gitmodules|.github/workflows/*)
+                    code=true
+                    ;;
+                esac
+                case "$file" in
+                  src/*|tests/*|.clang-format|requirements-clang-format.txt)
+                    format=true
+                    ;;
+                esac
+              done <<< "$files"
+              if [ "$code" = "true" ]; then
+                format=true
+                reason="code or workflow change"
+              elif [ "$format" = "true" ]; then
+                reason="format input change"
+              else
+                reason="non-code change"
+              fi
+            else
+              code=true
+              format=true
+            fi
+          fi
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          echo "format=$format" >> "$GITHUB_OUTPUT"
+          echo "reason=$reason" >> "$GITHUB_OUTPUT"
+          echo "CI plan: code=$code format=$format reason=$reason"
+
+  format:
+    needs: [changes]
+    if: needs.changes.outputs.format == 'true'
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+
+      - name: Cache pip downloads
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684
+        with:
+          path: ~\AppData\Local\pip\Cache
+          key: pip-${{ runner.os }}-${{ hashFiles('requirements-clang-format.txt') }}
+          restore-keys: |
+            pip-${{ runner.os }}-
+
+      - name: Check formatting
+        shell: pwsh
+        run: |
+          if (-not (Test-Path -LiteralPath ".clang-format")) {
+            throw ".clang-format is missing; clang-format --style=file needs it at the repository root"
+          }
+          python -m pip install --disable-pip-version-check --require-hashes -r requirements-clang-format.txt
+          if ($LASTEXITCODE -ne 0) {
+            throw "failed to install the pinned clang-format"
+          }
+          $scripts = python -c "import sysconfig; print(sysconfig.get_path('scripts'))"
+          $env:PATH = "$scripts;$env:PATH"
+
+          $files = @()
+          foreach ($root in @("src", "tests")) {
+            if (Test-Path -LiteralPath $root) {
+              $files += Get-ChildItem -LiteralPath $root -Recurse -File
+            }
+          }
+          $files = $files |
+            Where-Object { $_.Extension -in ".cpp", ".h", ".hpp" } |
+            Where-Object { $_.FullName -notmatch '[\\/](dyn_sol|third_party)[\\/]' }
+
+          if (-not $files) {
+            throw "no C++ sources were found under src or tests"
+          }
+
+          $failed = $false
+          foreach ($file in $files) {
+            & clang-format --dry-run --Werror --style=file $file.FullName
+            if ($LASTEXITCODE -ne 0) {
+              $failed = $true
+            }
+          }
+          if ($failed) {
+            throw "clang-format reported differences"
+          }
+
+  version:
+    needs: [changes]
+    if: needs.changes.outputs.code == 'true' && github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      value: ${{ steps.read.outputs.value }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Read version
+        id: read
+        shell: bash
+        run: |
+          cmake_file="CMakeLists.txt"
+          if [ ! -f "$cmake_file" ]; then
+            echo "$cmake_file was not found" >&2
+            exit 1
+          fi
+          version=$(sed -n 's/^[[:space:]]*set(HALITE_VERSION[[:space:]]\+"\([^"]*\)".*/\1/p' "$cmake_file" | head -n 1)
+          if [ -z "$version" ]; then
+            version=$(sed -n 's/^[[:space:]]*project([^)]*VERSION[[:space:]]\+\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\).*/\1/p' "$cmake_file" | head -n 1)
+          fi
+          if [ -z "$version" ]; then
+            echo "project version was not found in $cmake_file" >&2
+            exit 1
+          fi
+          if ! printf '%s' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "project version '$version' is not a valid version" >&2
+            exit 1
+          fi
+          echo "value=$version" >> "$GITHUB_OUTPUT"
+
+  plan:
+    needs: [changes]
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    outputs:
+      variants: ${{ steps.select.outputs.variants }}
+      windows_matrix: ${{ steps.select.outputs.windows_matrix }}
+      linux_matrix: ${{ steps.select.outputs.linux_matrix }}
+    steps:
+      - name: Select variants
+        id: select
+        shell: bash
+        env:
+          INPUT_VARIANTS: ${{ inputs.variants }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+
+          variants = ["baseline", "no-sqlite", "no-sodium", "minimal"] if os.environ.get("INPUT_VARIANTS") == "all" else ["baseline"]
+          groups = ["v51", "v52", "v53", "v54", "v55", "vjit", "vluau", "common"]
+
+          def build_matrix(archs, include_non_baseline_arm=True):
+              entries = []
+              for arch in archs:
+                  for variant in variants:
+                      if arch == "arm64" and variant != "baseline" and not include_non_baseline_arm:
+                          continue
+                      if variant == "baseline":
+                          for group in groups:
+                              entries.append({"arch": arch, "variant": variant, "group": group})
+                      else:
+                          entries.append({"arch": arch, "variant": variant, "group": "all"})
+              return entries
+
+          windows = build_matrix(["x64", "x86"])
+          linux = build_matrix(["x64", "x86", "arm64"], include_non_baseline_arm=False)
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              output.write("variants=" + json.dumps(variants, separators=(",", ":")) + "\n")
+              output.write("windows_matrix=" + json.dumps(windows, separators=(",", ":")) + "\n")
+              output.write("linux_matrix=" + json.dumps(linux, separators=(",", ":")) + "\n")
+          PY
+
+  build-windows:
+    name: windows-${{ matrix.arch }}-${{ matrix.variant }}-${{ matrix.group }}
+    needs: [changes, format, plan]
+    if: needs.changes.outputs.code == 'true'
+    runs-on: windows-2022
+    timeout-minutes: 75
+    env:
+      VCPKG_CACHE_VERSION: "3"
+      COMPILER_CACHE_VERSION: "1"
+      SCCACHE_DIR: ${{ github.workspace }}/.sccache
+      SCCACHE_CACHE_SIZE: 150M
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.windows_matrix) }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Resolve features
+        shell: pwsh
+        run: |
+          $sqlite = if ("${{ matrix.variant }}" -eq "baseline" -or "${{ matrix.variant }}" -eq "no-sodium") { "ON" } else { "OFF" }
+          $sodium = if ("${{ matrix.variant }}" -eq "baseline" -or "${{ matrix.variant }}" -eq "no-sqlite") { "ON" } else { "OFF" }
+          $compression = if ("${{ matrix.variant }}" -eq "minimal") { "OFF" } else { "ON" }
+          "HALITE_SQLITE=$sqlite" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "HALITE_SODIUM=$sodium" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "HALITE_ZLIB=$compression" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "HALITE_ZSTD=$compression" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "HALITE_BROTLI=$compression" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Prepare pinned vcpkg
+        shell: pwsh
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP "vcpkg-pinned"
+          if (-not (Test-Path -LiteralPath (Join-Path $root "vcpkg.exe"))) {
+            Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
+            git init -q $root
+            git -C $root remote add origin https://github.com/microsoft/vcpkg.git
+            git -C $root fetch -q --depth 1 origin $env:VCPKG_COMMIT
+            git -C $root checkout -q --detach FETCH_HEAD
+            Push-Location $root
+            try {
+              & .\bootstrap-vcpkg.bat -disableMetrics
+            } finally {
+              Pop-Location
+            }
+            if ($LASTEXITCODE -ne 0) {
+              throw "vcpkg bootstrap failed with exit code $LASTEXITCODE"
+            }
+          }
+          "VCPKG_ROOT=$root" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Restore vcpkg cache
+        id: vcpkg-cache
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684
+        with:
+          path: ${{ github.workspace }}/.vcpkg-cache
+          key: vcpkg-${{ runner.os }}-${{ matrix.arch }}-${{ matrix.variant }}-${{ env.VCPKG_CACHE_VERSION }}
+          restore-keys: |
+            vcpkg-${{ runner.os }}-${{ matrix.arch }}-${{ matrix.variant }}-
+            vcpkg-${{ runner.os }}-${{ matrix.arch }}-
+
+      - name: Install dependencies
+        shell: pwsh
+        run: |
+          $root = $env:VCPKG_ROOT
+          if (-not $root) {
+            throw "VCPKG_ROOT was not set"
+          }
+          $packages = @()
+          if ($env:HALITE_SODIUM -eq "ON") { $packages += "libsodium" }
+          if ($env:HALITE_ZLIB -eq "ON") { $packages += "zlib" }
+          if ($env:HALITE_ZSTD -eq "ON") { $packages += "zstd" }
+          if ($env:HALITE_BROTLI -eq "ON") { $packages += "brotli" }
+          if ($packages.Count -gt 0) {
+            $cache = (Join-Path $env:GITHUB_WORKSPACE ".vcpkg-cache").Replace("\", "/")
+            New-Item -ItemType Directory -Path $cache -Force | Out-Null
+            $env:VCPKG_BINARY_SOURCES = "clear;files,$cache,readwrite"
+            $triplet = if ("${{ matrix.arch }}" -eq "x86") { "x86-windows-static" } else { "x64-windows-static" }
+            & "$root\vcpkg.exe" install @packages --triplet $triplet --clean-after-build
+            if ($LASTEXITCODE -ne 0) {
+              throw "vcpkg install failed with exit code $LASTEXITCODE"
+            }
+          }
+          "VCPKG_ROOT=$root" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Save vcpkg cache
+        if: (matrix.group == 'common' || matrix.group == 'all') && steps.vcpkg-cache.outputs.cache-hit != 'true' && (matrix.variant == 'baseline' || matrix.variant == 'no-sqlite' || matrix.variant == 'no-sodium')
+        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684
+        with:
+          path: ${{ github.workspace }}/.vcpkg-cache
+          key: vcpkg-${{ runner.os }}-${{ matrix.arch }}-${{ matrix.variant }}-${{ env.VCPKG_CACHE_VERSION }}
+
+      - name: Install sccache
+        shell: pwsh
+        run: |
+          choco install sccache --version 0.19.0 -y --no-progress
+          if ($LASTEXITCODE -ne 0) {
+            throw "sccache install failed with exit code $LASTEXITCODE"
+          }
+          sccache --version
+
+      - name: Restore compiler cache
+        id: compiler-cache
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684
+        with:
+          path: ${{ github.workspace }}/.sccache
+          key: sccache-${{ runner.os }}-${{ matrix.arch }}-${{ matrix.variant }}-${{ matrix.group }}-${{ env.COMPILER_CACHE_VERSION }}
+
+      - name: Resolve MSVC environment
+        id: msvc
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (-not (Test-Path -LiteralPath $vswhere)) {
+            throw "vswhere.exe was not found"
+          }
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vsPath) {
+            throw "Visual Studio C++ tools were not found"
+          }
+          $vcvars = Join-Path $vsPath "VC\Auxiliary\Build\vcvarsall.bat"
+          if (-not (Test-Path -LiteralPath $vcvars)) {
+            throw "vcvarsall.bat was not found at $vcvars"
+          }
+          $arch = if ("${{ matrix.arch }}" -eq "x86") { "x86" } else { "x64" }
+          $vcpkgRoot = $env:VCPKG_ROOT
+          if (-not $vcpkgRoot) {
+            throw "VCPKG_ROOT was not set"
+          }
+          $wrapper = Join-Path $env:RUNNER_TEMP "msvc-${{ matrix.arch }}.cmd"
+          $content = "@echo off`r`ncall `"$vcvars`" $arch || exit /b 1`r`nset `"VCPKG_ROOT=$vcpkgRoot`"`r`n%*`r`n"
+          Set-Content -LiteralPath $wrapper -Value $content -Encoding ascii
+          "wrapper=$wrapper" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Restore test runtimes cache
+        id: runtimes-cache
+        if: (matrix.variant == 'baseline' && matrix.group == 'common') || matrix.group == 'all'
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684
+        with:
+          path: test-runtimes
+          key: runtimes-${{ runner.os }}-${{ matrix.arch }}-${{ hashFiles('tests/build_runtimes.ps1') }}
+
+      - name: Build test runtimes
+        if: ((matrix.variant == 'baseline' && matrix.group == 'common') || matrix.group == 'all') && steps.runtimes-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          pwsh -NoProfile -ExecutionPolicy Bypass -File tests/build_runtimes.ps1 -Arch "${{ matrix.arch }}"
+          if ($LASTEXITCODE -ne 0) {
+            throw "failed to build test runtimes"
+          }
+
+      - name: Save test runtimes cache
+        if: matrix.variant == 'baseline' && matrix.group == 'common' && steps.runtimes-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684
+        with:
+          path: test-runtimes
+          key: runtimes-${{ runner.os }}-${{ matrix.arch }}-${{ hashFiles('tests/build_runtimes.ps1') }}
+
+      - name: Configure
+        shell: cmd
+        run: call "${{ steps.msvc.outputs.wrapper }}" cmake -S . -B build/windows-${{ matrix.arch }} -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache -DHALITE_ENABLE_SQLITE=%HALITE_SQLITE% -DHALITE_ENABLE_SODIUM=%HALITE_SODIUM% -DHALITE_REQUIRE_SODIUM=%HALITE_SODIUM% -DHALITE_ENABLE_ZLIB=%HALITE_ZLIB% -DHALITE_REQUIRE_ZLIB=%HALITE_ZLIB% -DHALITE_ENABLE_ZSTD=%HALITE_ZSTD% -DHALITE_REQUIRE_ZSTD=%HALITE_ZSTD% -DHALITE_ENABLE_BROTLI=%HALITE_BROTLI% -DHALITE_REQUIRE_BROTLI=%HALITE_BROTLI% -DHALITE_STATIC_DEPS=ON -DHALITE_MSVC_STATIC_RUNTIME=ON
+
+      - name: Build group
+        if: matrix.group != 'all'
+        shell: cmd
+        run: call "${{ steps.msvc.outputs.wrapper }}" cmake --build build/windows-${{ matrix.arch }} --parallel --target halite_group_${{ matrix.group }}
+
+      - name: Build all
+        if: matrix.group == 'all'
+        shell: cmd
+        run: call "${{ steps.msvc.outputs.wrapper }}" cmake --build build/windows-${{ matrix.arch }} --parallel
+
+      - name: Stop sccache server
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          if (Get-Command sccache -ErrorAction SilentlyContinue) {
+            sccache --stop-server | Out-Null
+            exit 0
+          }
+
+      - name: Save compiler cache
+        if: always() && steps.compiler-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684
+        with:
+          path: ${{ github.workspace }}/.sccache
+          key: sccache-${{ runner.os }}-${{ matrix.arch }}-${{ matrix.variant }}-${{ matrix.group }}-${{ env.COMPILER_CACHE_VERSION }}
+
+      - name: Test
+        if: matrix.variant != 'baseline'
+        shell: pwsh
+        run: |
+          ctest --test-dir build/windows-${{ matrix.arch }} -C Release --output-on-failure
+          if ($LASTEXITCODE -ne 0) {
+            throw "ctest failed with exit code $LASTEXITCODE"
+          }
+
+      - name: Verify outputs
+        shell: pwsh
+        run: |
+          $bits = if ("${{ matrix.arch }}" -eq "x64") { "win64" } else { "win86" }
+          $group = "${{ matrix.group }}"
+          $bin = "build/windows-${{ matrix.arch }}/bin/Release"
+          if (-not (Test-Path -LiteralPath $bin)) {
+            throw "$bin was not produced"
+          }
+          $found = Get-ChildItem -LiteralPath $bin -Recurse -File | ForEach-Object { $_.Name }
+          if ($group -eq "all") {
+            $expected = @("v51", "v52", "v53", "v54", "v55", "vjit", "vluau") |
+              ForEach-Object { "halite_$($_)_$bits.dll" }
+          } elseif ($group -eq "common") {
+            $expected = @(
+              "halite_e2e_host.exe",
+              "halite_e2e_host_luau.exe",
+              "halite_e2e_host_v51.exe",
+              "halite_e2e_host_v52.exe",
+              "halite_e2e_host_v53.exe",
+              "halite_e2e_host_v54.exe",
+              "halite_e2e_host_v55.exe"
+            )
+          } else {
+            $hostName = if ($group -eq "vjit") {
+              "halite_e2e_host.exe"
+            } elseif ($group -eq "vluau") {
+              "halite_e2e_host_luau.exe"
+            } else {
+              "halite_e2e_host_${group}.exe"
+            }
+            $expected = @("halite_${group}_${bits}.dll", $hostName)
+          }
+          $missing = @($expected | Where-Object { $found -notcontains $_ })
+          if ($missing.Count -gt 0) {
+            throw "missing build outputs: $($missing -join ', ')"
+          }
+
+      - name: Prepare artifact anchor
+        if: matrix.variant == 'baseline' && matrix.group != 'common'
+        shell: pwsh
+        run: Set-Content -LiteralPath "ci-artifact-${{ matrix.arch }}-${{ matrix.group }}.txt" -Value "${{ matrix.group }}"
+
+      - name: Upload baseline module
+        if: matrix.variant == 'baseline' && matrix.group != 'common'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: windows-${{ matrix.arch }}-baseline-module-${{ matrix.group }}
+          path: |
+            build/windows-${{ matrix.arch }}/bin/Release
+            ci-artifact-${{ matrix.arch }}-${{ matrix.group }}.txt
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload baseline common
+        if: matrix.variant == 'baseline' && matrix.group == 'common'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: windows-${{ matrix.arch }}-baseline-common
+          path: |
+            build/windows-${{ matrix.arch }}/bin/Release
+            build/windows-${{ matrix.arch }}/CTestTestfile.cmake
+            build/windows-${{ matrix.arch }}/tests/CTestTestfile.cmake
+            test-runtimes
+          if-no-files-found: error
+          retention-days: 14
+
+  build-linux:
+    name: linux-${{ matrix.arch }}-${{ matrix.variant }}-${{ matrix.group }}
+    needs: [changes, format, plan]
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 60
+    env:
+      VCPKG_CACHE_VERSION: "3"
+      COMPILER_CACHE_VERSION: "1"
+      LUAJIT_COMMIT: b82d612fe6d4d9901e63cb9fb9d7ddd201b03180
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 75M
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CCACHE_NOHASHDIR: "true"
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.linux_matrix) }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Resolve features
+        run: |
+          case "${{ matrix.variant }}" in
+            baseline) sqlite=ON; sodium=ON; compression=ON ;;
+            no-sqlite) sqlite=OFF; sodium=ON; compression=ON ;;
+            no-sodium) sqlite=ON; sodium=OFF; compression=ON ;;
+            minimal) sqlite=OFF; sodium=OFF; compression=OFF ;;
+            *) echo "unknown variant: ${{ matrix.variant }}" >&2; exit 1 ;;
+          esac
+          echo "HALITE_SQLITE=$sqlite" >> "$GITHUB_ENV"
+          echo "HALITE_SODIUM=$sodium" >> "$GITHUB_ENV"
+          echo "HALITE_ZLIB=$compression" >> "$GITHUB_ENV"
+          echo "HALITE_ZSTD=$compression" >> "$GITHUB_ENV"
+          echo "HALITE_BROTLI=$compression" >> "$GITHUB_ENV"
+
+      - name: Restore vcpkg cache
+        id: vcpkg-cache
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684
+        with:
+          path: ${{ github.workspace }}/.vcpkg-cache
+          key: vcpkg-${{ runner.os }}-${{ matrix.arch }}-${{ matrix.variant }}-${{ env.VCPKG_CACHE_VERSION }}
+          restore-keys: |
+            vcpkg-${{ runner.os }}-${{ matrix.arch }}-${{ matrix.variant }}-
+            vcpkg-${{ runner.os }}-${{ matrix.arch }}-
+
+      - name: Install dependencies
+        run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
+          if [ "${{ matrix.arch }}" = "x86" ]; then
+            sudo dpkg --add-architecture i386
+            sudo apt-get update
+            packages="gcc-multilib g++-multilib libc6-dev-i386 ccache autoconf autoconf-archive automake libtool"
+          else
+            sudo apt-get update
+            packages="luajit libluajit-5.1-dev ccache autoconf autoconf-archive automake libtool"
+            if [ "${{ matrix.arch }}" = "arm64" ]; then
+              packages="$packages cmake ninja-build"
+              export VCPKG_FORCE_SYSTEM_BINARIES=1
+            fi
+          fi
+          sudo apt-get install -y $packages
+          packages=()
+          if [ "$HALITE_SODIUM" = "ON" ]; then packages+=(libsodium); fi
+          if [ "$HALITE_ZLIB" = "ON" ]; then packages+=(zlib); fi
+          if [ "$HALITE_ZSTD" = "ON" ]; then packages+=(zstd); fi
+          if [ "$HALITE_BROTLI" = "ON" ]; then packages+=(brotli); fi
+          if [ "${#packages[@]}" -gt 0 ]; then
+            vcpkg_root="$RUNNER_TEMP/vcpkg-pinned"
+            if [ ! -x "$vcpkg_root/vcpkg" ]; then
+              rm -rf "$vcpkg_root"
+              git init -q "$vcpkg_root"
+              git -C "$vcpkg_root" remote add origin https://github.com/microsoft/vcpkg
+              git -C "$vcpkg_root" fetch -q --depth 1 origin "$VCPKG_COMMIT"
+              git -C "$vcpkg_root" checkout -q --detach FETCH_HEAD
+              "$vcpkg_root/bootstrap-vcpkg.sh" -disableMetrics
+            fi
+            cache="$GITHUB_WORKSPACE/.vcpkg-cache"
+            mkdir -p "$cache"
+            export VCPKG_BINARY_SOURCES="clear;files,$cache,readwrite"
+            case "${{ matrix.arch }}" in
+              x86) triplet=x86-linux ;;
+              arm64) triplet=arm64-linux ;;
+              *) triplet=x64-linux ;;
+            esac
+            "$vcpkg_root/vcpkg" install "${packages[@]}" --triplet "$triplet" --clean-after-build
+            prefix="$vcpkg_root/installed/$triplet"
+            if [ "$HALITE_SODIUM" = "ON" ]; then echo "HALITE_SODIUM_ROOT=$prefix" >> "$GITHUB_ENV"; fi
+            if [ "$HALITE_ZLIB" = "ON" ]; then echo "HALITE_ZLIB_ROOT=$prefix" >> "$GITHUB_ENV"; fi
+            if [ "$HALITE_ZSTD" = "ON" ]; then echo "HALITE_ZSTD_ROOT=$prefix" >> "$GITHUB_ENV"; fi
+            if [ "$HALITE_BROTLI" = "ON" ]; then echo "HALITE_BROTLI_ROOT=$prefix" >> "$GITHUB_ENV"; fi
+          fi
+
+      - name: Save vcpkg cache
+        if: (matrix.group == 'common' || matrix.group == 'all') && steps.vcpkg-cache.outputs.cache-hit != 'true' && (matrix.variant == 'baseline' || matrix.variant == 'no-sqlite' || matrix.variant == 'no-sodium')
+        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684
+        with:
+          path: ${{ github.workspace }}/.vcpkg-cache
+          key: vcpkg-${{ runner.os }}-${{ matrix.arch }}-${{ matrix.variant }}-${{ env.VCPKG_CACHE_VERSION }}
+
+      - name: Restore compiler cache
+        id: compiler-cache
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: ccache-${{ runner.os }}-${{ matrix.arch }}-${{ matrix.variant }}-${{ matrix.group }}-${{ env.COMPILER_CACHE_VERSION }}
+
+      - name: Build 32-bit LuaJIT
+        if: matrix.arch == 'x86' && matrix.variant != 'baseline'
+        run: |
+          git init -q "$RUNNER_TEMP/LuaJIT"
+          git -C "$RUNNER_TEMP/LuaJIT" remote add origin https://github.com/LuaJIT/LuaJIT.git
+          git -C "$RUNNER_TEMP/LuaJIT" fetch -q --depth 1 origin "$LUAJIT_COMMIT"
+          git -C "$RUNNER_TEMP/LuaJIT" checkout -q --detach FETCH_HEAD
+          make -C "$RUNNER_TEMP/LuaJIT" -j"$(nproc)" "HOST_CC=gcc -m32" "CC=gcc -m32"
+          sudo make -C "$RUNNER_TEMP/LuaJIT" install PREFIX=/usr/local "HOST_CC=gcc -m32" "CC=gcc -m32"
+
+      - name: Restore test runtimes cache
+        id: runtimes-cache
+        if: (matrix.variant == 'baseline' && matrix.group == 'common') || matrix.group == 'all'
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684
+        with:
+          path: test-runtimes
+          key: runtimes-${{ runner.os }}-${{ matrix.arch }}-${{ hashFiles('tests/build_runtimes.sh') }}
+
+      - name: Build test runtimes
+        if: ((matrix.variant == 'baseline' && matrix.group == 'common') || matrix.group == 'all') && steps.runtimes-cache.outputs.cache-hit != 'true'
+        run: |
+          bash tests/build_runtimes.sh --arch "${{ matrix.arch }}"
+
+      - name: Save test runtimes cache
+        if: matrix.variant == 'baseline' && matrix.group == 'common' && steps.runtimes-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684
+        with:
+          path: test-runtimes
+          key: runtimes-${{ runner.os }}-${{ matrix.arch }}-${{ hashFiles('tests/build_runtimes.sh') }}
+
+      - name: Configure
+        run: |
+          flags=("-DCMAKE_C_COMPILER_LAUNCHER=ccache" "-DCMAKE_CXX_COMPILER_LAUNCHER=ccache" "-DHALITE_ENABLE_SQLITE=$HALITE_SQLITE" "-DHALITE_ENABLE_SODIUM=$HALITE_SODIUM" "-DHALITE_ENABLE_ZLIB=$HALITE_ZLIB" "-DHALITE_ENABLE_ZSTD=$HALITE_ZSTD" "-DHALITE_ENABLE_BROTLI=$HALITE_BROTLI" "-DHALITE_STATIC_DEPS=ON")
+          if [ "$HALITE_SODIUM" = "ON" ]; then
+            flags+=("-DHALITE_REQUIRE_SODIUM=ON" "-DHALITE_SODIUM_ROOT=$HALITE_SODIUM_ROOT")
+          fi
+          if [ "$HALITE_ZLIB" = "ON" ]; then
+            flags+=("-DHALITE_REQUIRE_ZLIB=ON" "-DHALITE_ZLIB_ROOT=$HALITE_ZLIB_ROOT")
+          fi
+          if [ "$HALITE_ZSTD" = "ON" ]; then
+            flags+=("-DHALITE_REQUIRE_ZSTD=ON" "-DHALITE_ZSTD_ROOT=$HALITE_ZSTD_ROOT")
+          fi
+          if [ "$HALITE_BROTLI" = "ON" ]; then
+            flags+=("-DHALITE_REQUIRE_BROTLI=ON" "-DHALITE_BROTLI_ROOT=$HALITE_BROTLI_ROOT")
+          fi
+          if [ "${{ matrix.arch }}" = "x86" ] && [ "${{ matrix.variant }}" != "baseline" ]; then
+            flags+=("-DHALITE_TEST_LUA=/usr/local/lib/libluajit-5.1.so")
+          fi
+          cmake --preset "linux-${{ matrix.arch }}" "${flags[@]}"
+
+      - name: Build group
+        if: matrix.group != 'all'
+        run: |
+          cmake --build --preset "linux-${{ matrix.arch }}-release" --parallel --target halite_group_${{ matrix.group }}
+
+      - name: Build all
+        if: matrix.group == 'all'
+        run: |
+          cmake --build --preset "linux-${{ matrix.arch }}-release" --parallel
+
+      - name: Save compiler cache
+        if: steps.compiler-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: ccache-${{ runner.os }}-${{ matrix.arch }}-${{ matrix.variant }}-${{ matrix.group }}-${{ env.COMPILER_CACHE_VERSION }}
+
+      - name: Verify static dependencies
+        if: matrix.group != 'common'
+        shell: bash
+        run: |
+          case "${{ matrix.arch }}" in
+            x86) bits=linux86 ;;
+            arm64) bits=linuxarm64 ;;
+            *) bits=linux64 ;;
+          esac
+          target="${{ matrix.group }}"
+          if [ "$target" = "all" ]; then
+            target=vjit
+          fi
+          module="build/linux-${{ matrix.arch }}/bin/Release/halite_${target}_${bits}.so"
+          if readelf -d "$module" | grep -E 'NEEDED.*(libsodium|libz\.|libzstd|libbrotli|libstdc\+\+|libgcc_s)'; then
+            echo "unexpected shared dependency in $module" >&2
+            exit 1
+          fi
+
+      - name: Test
+        if: matrix.variant != 'baseline'
+        run: |
+          ctest --preset "linux-${{ matrix.arch }}-release" --output-on-failure
+
+      - name: Verify outputs
+        shell: bash
+        run: |
+          case "${{ matrix.arch }}" in
+            x86) bits=linux86 ;;
+            arm64) bits=linuxarm64 ;;
+            *) bits=linux64 ;;
+          esac
+          group="${{ matrix.group }}"
+          bin="build/linux-${{ matrix.arch }}/bin/Release"
+          if [ "$group" = "common" ]; then
+            for host in halite_e2e_host halite_e2e_host_luau halite_e2e_host_v51 halite_e2e_host_v52 halite_e2e_host_v53 halite_e2e_host_v54 halite_e2e_host_v55; do
+              if [ ! -x "$bin/$host" ]; then
+                echo "missing build output: $host" >&2
+                exit 1
+              fi
+            done
+            exit 0
+          fi
+          if [ "$group" = "all" ]; then
+            missing=0
+            for target in v51 v52 v53 v54 v55 vjit vluau; do
+              name="halite_${target}_${bits}.so"
+              if ! find "$bin" -type f -name "$name" -print -quit | grep -q .; then
+                echo "missing build output: $name" >&2
+                missing=1
+              fi
+            done
+            if [ "$missing" -ne 0 ]; then
+              exit 1
+            fi
+            exit 0
+          fi
+          name="halite_${group}_${bits}.so"
+          if ! find "$bin" -type f -name "$name" -print -quit | grep -q .; then
+            echo "missing build output: $name" >&2
+            exit 1
+          fi
+
+      - name: Prepare artifact anchor
+        if: matrix.variant == 'baseline' && matrix.group != 'common'
+        shell: bash
+        run: printf '%s\n' "${{ matrix.group }}" > "ci-artifact-${{ matrix.arch }}-${{ matrix.group }}.txt"
+
+      - name: Upload baseline module
+        if: matrix.variant == 'baseline' && matrix.group != 'common'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: linux-${{ matrix.arch }}-baseline-module-${{ matrix.group }}
+          path: |
+            build/linux-${{ matrix.arch }}/bin/Release
+            ci-artifact-${{ matrix.arch }}-${{ matrix.group }}.txt
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload baseline common
+        if: matrix.variant == 'baseline' && matrix.group == 'common'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: linux-${{ matrix.arch }}-baseline-common
+          path: |
+            build/linux-${{ matrix.arch }}/bin/Release
+            build/linux-${{ matrix.arch }}/CTestTestfile.cmake
+            build/linux-${{ matrix.arch }}/tests/CTestTestfile.cmake
+            test-runtimes
+          if-no-files-found: error
+          retention-days: 14
+
+  linux-arm:
+    name: linux-arm-${{ matrix.group }}
+    needs: [changes, format]
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    env:
+      VCPKG_CACHE_VERSION: "3"
+      COMPILER_CACHE_VERSION: "1"
+      LUAJIT_COMMIT: b82d612fe6d4d9901e63cb9fb9d7ddd201b03180
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 75M
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CCACHE_NOHASHDIR: "true"
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [v51, v52, v53, v54, v55, vjit, vluau, common]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Restore vcpkg cache
+        id: vcpkg-cache
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684
+        with:
+          path: ${{ github.workspace }}/.vcpkg-cache
+          key: vcpkg-${{ runner.os }}-arm-baseline-${{ env.VCPKG_CACHE_VERSION }}
+          restore-keys: |
+            vcpkg-${{ runner.os }}-arm-baseline-
+            vcpkg-${{ runner.os }}-arm-
+
+      - name: Restore compiler cache
+        id: compiler-cache
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: ccache-${{ runner.os }}-arm-baseline-${{ matrix.group }}-${{ env.COMPILER_CACHE_VERSION }}
+
+      - name: Restore test runtimes cache
+        id: runtimes-cache
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684
+        with:
+          path: test-runtimes
+          key: runtimes-${{ runner.os }}-arm-${{ hashFiles('tests/build_runtimes.sh') }}
+
+      - name: Install dependencies
+        run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build ccache pkg-config autoconf autoconf-archive automake libtool \
+            gcc-arm-linux-gnueabihf g++-arm-linux-gnueabihf qemu-user-static binfmt-support
+          export VCPKG_FORCE_SYSTEM_BINARIES=1
+          vcpkg_root="$RUNNER_TEMP/vcpkg-pinned"
+          if [ ! -x "$vcpkg_root/vcpkg" ]; then
+            rm -rf "$vcpkg_root"
+            git init -q "$vcpkg_root"
+            git -C "$vcpkg_root" remote add origin https://github.com/microsoft/vcpkg
+            git -C "$vcpkg_root" fetch -q --depth 1 origin "$VCPKG_COMMIT"
+            git -C "$vcpkg_root" checkout -q --detach FETCH_HEAD
+            "$vcpkg_root/bootstrap-vcpkg.sh" -disableMetrics
+          fi
+          cache="$GITHUB_WORKSPACE/.vcpkg-cache"
+          mkdir -p "$cache"
+          export VCPKG_BINARY_SOURCES="clear;files,$cache,readwrite"
+          "$vcpkg_root/vcpkg" install libsodium zlib zstd brotli --triplet arm-linux --clean-after-build
+          prefix="$vcpkg_root/installed/arm-linux"
+          echo "HALITE_SODIUM_ROOT=$prefix" >> "$GITHUB_ENV"
+          echo "HALITE_ZLIB_ROOT=$prefix" >> "$GITHUB_ENV"
+          echo "HALITE_ZSTD_ROOT=$prefix" >> "$GITHUB_ENV"
+          echo "HALITE_BROTLI_ROOT=$prefix" >> "$GITHUB_ENV"
+
+      - name: Save vcpkg cache
+        if: matrix.group == 'common' && steps.vcpkg-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684
+        with:
+          path: ${{ github.workspace }}/.vcpkg-cache
+          key: vcpkg-${{ runner.os }}-arm-baseline-${{ env.VCPKG_CACHE_VERSION }}
+
+      - name: Register ARM binfmt
+        run: |
+          sudo mount binfmt_misc -t binfmt_misc /proc/sys/fs/binfmt_misc 2>/dev/null || true
+          if [ ! -e /proc/sys/fs/binfmt_misc/qemu-arm ] && [ ! -f /var/lib/binfmts/qemu-arm ]; then
+            sudo update-binfmts --install qemu-arm /usr/bin/qemu-arm-static \
+              --magic '\x7f\x45\x4c\x46\x01\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x28\x00' \
+              --mask '\xff\xff\xff\xff\xff\xff\xff\x00\xff\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff\xff' \
+              --offset 0
+          fi
+          sudo update-binfmts --enable qemu-arm || test -e /proc/sys/fs/binfmt_misc/qemu-arm
+
+      - name: Build test runtimes
+        if: steps.runtimes-cache.outputs.cache-hit != 'true'
+        env:
+          CC: arm-linux-gnueabihf-gcc
+          CXX: arm-linux-gnueabihf-g++
+          HOST_CC: arm-linux-gnueabihf-gcc
+          CROSS: arm-linux-gnueabihf-
+          QEMU_LD_PREFIX: /usr/arm-linux-gnueabihf
+        run: |
+          bash tests/build_runtimes.sh --arch arm
+
+      - name: Save test runtimes cache
+        if: matrix.group == 'common' && steps.runtimes-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684
+        with:
+          path: test-runtimes
+          key: runtimes-${{ runner.os }}-arm-${{ hashFiles('tests/build_runtimes.sh') }}
+
+      - name: Configure
+        shell: bash
+        run: |
+          flags=(
+            "-DCMAKE_TOOLCHAIN_FILE=$PWD/cmake/toolchains/linux-arm.cmake"
+            "-DCMAKE_C_COMPILER_LAUNCHER=ccache"
+            "-DCMAKE_CXX_COMPILER_LAUNCHER=ccache"
+            "-DHALITE_ENABLE_SODIUM=ON"
+            "-DHALITE_STATIC_DEPS=ON"
+            "-DHALITE_SODIUM_ROOT=$HALITE_SODIUM_ROOT"
+            "-DHALITE_REQUIRE_SODIUM=ON"
+            "-DHALITE_ENABLE_ZLIB=ON"
+            "-DHALITE_REQUIRE_ZLIB=ON"
+            "-DHALITE_ZLIB_ROOT=$HALITE_ZLIB_ROOT"
+            "-DHALITE_ENABLE_ZSTD=ON"
+            "-DHALITE_REQUIRE_ZSTD=ON"
+            "-DHALITE_ZSTD_ROOT=$HALITE_ZSTD_ROOT"
+            "-DHALITE_ENABLE_BROTLI=ON"
+            "-DHALITE_REQUIRE_BROTLI=ON"
+            "-DHALITE_BROTLI_ROOT=$HALITE_BROTLI_ROOT"
+          )
+          cmake --preset linux-arm "${flags[@]}"
+
+      - name: Build group
+        run: |
+          cmake --build --preset linux-arm-release --parallel --target halite_group_${{ matrix.group }}
+
+      - name: Save compiler cache
+        if: steps.compiler-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: ccache-${{ runner.os }}-arm-baseline-${{ matrix.group }}-${{ env.COMPILER_CACHE_VERSION }}
+
+      - name: Verify static dependencies
+        if: matrix.group != 'common'
+        shell: bash
+        run: |
+          module="build/linux-arm/bin/Release/halite_${{ matrix.group }}_linuxarm.so"
+          if readelf -d "$module" | grep -E 'NEEDED.*(libsodium|libz\.|libzstd|libbrotli|libstdc\+\+|libgcc_s)'; then
+            echo "unexpected shared dependency in $module" >&2
+            exit 1
+          fi
+
+      - name: Verify outputs
+        shell: bash
+        run: |
+          bin="build/linux-arm/bin/Release"
+          if [ "${{ matrix.group }}" = "common" ]; then
+            for host in halite_e2e_host halite_e2e_host_luau halite_e2e_host_v51 halite_e2e_host_v52 halite_e2e_host_v53 halite_e2e_host_v54 halite_e2e_host_v55; do
+              if [ ! -x "$bin/$host" ]; then
+                echo "missing build output: $host" >&2
+                exit 1
+              fi
+            done
+            exit 0
+          fi
+          name="halite_${{ matrix.group }}_linuxarm.so"
+          if ! find "$bin" -type f -name "$name" -print -quit | grep -q .; then
+            echo "missing build output: $name" >&2
+            exit 1
+          fi
+
+      - name: Test
+        shell: bash
+        run: |
+          group="${{ matrix.group }}"
+          if [ "$group" = "common" ]; then
+            exit 0
+          elif [ "$group" = "vjit" ]; then
+            ctest --test-dir build/linux-arm --output-on-failure --parallel 1 \
+              -R '^(e2e_vjit_|artifact_halite_vjit$)'
+          elif [ "$group" = "vluau" ]; then
+            ctest --test-dir build/linux-arm --output-on-failure --parallel 1 \
+              -R '^(e2e_vluau_|artifact_halite_vluau$)'
+          else
+            version="${group#v}"
+            ctest --test-dir build/linux-arm --output-on-failure --parallel 1 \
+              -R "^(e2e_v${version}_|artifact_halite_v${version}$)"
+          fi
+
+      - name: Prepare artifact anchor
+        if: matrix.group != 'common'
+        shell: bash
+        run: printf '%s\n' "${{ matrix.group }}" > "ci-artifact-arm-${{ matrix.group }}.txt"
+
+      - name: Upload baseline module
+        if: matrix.group != 'common'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: linux-arm-baseline-module-${{ matrix.group }}
+          path: |
+            build/linux-arm/bin/Release
+            ci-artifact-arm-${{ matrix.group }}.txt
+          if-no-files-found: error
+          retention-days: 14
+
+  test-windows:
+    name: test-windows-${{ matrix.arch }}-${{ matrix.lua }}
+    needs: [changes, format, build-windows]
+    if: needs.changes.outputs.code == 'true'
+    runs-on: windows-2022
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x64, x86]
+        lua: ["5.1", "5.2", "5.3", "5.4", "5.5", "luajit", "luau"]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+
+      - name: Download baseline artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: windows-${{ matrix.arch }}-baseline-*
+          merge-multiple: true
+          path: ${{ github.workspace }}
+
+      - name: Test
+        shell: pwsh
+        run: |
+          $lua = "${{ matrix.lua }}"
+          $arguments = @("--test-dir", "build/windows-${{ matrix.arch }}", "-C", "Release", "--output-on-failure")
+          if ($lua -eq "luajit") {
+            $arguments += @("-E", "(^e2e_v5[1-5]_|^e2e_vluau_|^artifact_halite_v5[1-5]$|^artifact_halite_vluau$)")
+          } elseif ($lua -eq "luau") {
+            $arguments += @("-R", "^(e2e_vluau_|artifact_halite_vluau$)")
+          } else {
+            $version = $lua.Replace(".", "")
+            $arguments += @("-R", "^(e2e_v${version}_|artifact_halite_v${version}$)")
+          }
+          & ctest @arguments
+          if ($LASTEXITCODE -ne 0) {
+            throw "ctest failed with exit code $LASTEXITCODE"
+          }
+
+  test-linux:
+    name: test-linux-${{ matrix.arch }}-${{ matrix.lua }}
+    needs: [changes, format, build-linux]
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x64, x86, arm64]
+        lua: ["5.1", "5.2", "5.3", "5.4", "5.5", "luajit", "luau"]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+
+      - name: Download baseline artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: linux-${{ matrix.arch }}-baseline-*
+          merge-multiple: true
+          path: ${{ github.workspace }}
+
+      - name: Install 32-bit runtime
+        if: matrix.arch == 'x86'
+        run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
+          sudo dpkg --add-architecture i386
+          sudo apt-get update
+          sudo apt-get install -y libc6:i386 libstdc++6:i386
+
+      - name: Restore executable permissions
+        run: |
+          find "build/linux-${{ matrix.arch }}/bin/Release" -maxdepth 1 -type f -exec chmod +x {} +
+          find test-runtimes -type f -name '*.so' -exec chmod +x {} +
+
+      - name: Test
+        shell: bash
+        run: |
+          lua="${{ matrix.lua }}"
+          build_dir="build/linux-${{ matrix.arch }}"
+          if [ "$lua" = "luajit" ]; then
+            ctest --test-dir "$build_dir" --output-on-failure -E "(^e2e_v5[1-5]_|^e2e_vluau_|^artifact_halite_v5[1-5]$|^artifact_halite_vluau$)"
+          elif [ "$lua" = "luau" ]; then
+            ctest --test-dir "$build_dir" --output-on-failure -R "^(e2e_vluau_|artifact_halite_vluau$)"
+          else
+            version="${lua/./}"
+            ctest --test-dir "$build_dir" --output-on-failure -R "^(e2e_v${version}_|artifact_halite_v${version}$)"
+          fi
+
+  sanitize-linux-asan:
+    name: linux-x64-asan-ubsan
+    needs: [changes, format]
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 300M
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CCACHE_NOHASHDIR: "true"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Install dependencies
+        run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build g++ ccache libsodium-dev zlib1g-dev libzstd-dev libbrotli-dev luajit libluajit-5.1-dev
+
+      - name: Restore compiler cache
+        id: compiler-cache
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: ccache-${{ runner.os }}-x64-asan-${{ env.COMPILER_CACHE_VERSION }}
+          restore-keys: |
+            ccache-${{ runner.os }}-x64-asan-
+
+      - name: Configure
+        run: |
+          cmake --preset linux-x64-asan \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+
+      - name: Build
+        run: |
+          cmake --build --preset linux-x64-asan-build --parallel 4 \
+            --target halite_vjit halite_e2e_host
+
+      - name: Save compiler cache
+        if: steps.compiler-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: ccache-${{ runner.os }}-x64-asan-${{ env.COMPILER_CACHE_VERSION }}
+
+      - name: Test
+        env:
+          ASAN_OPTIONS: detect_leaks=1:abort_on_error=1:halt_on_error=1
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+        run: |
+          ctest --test-dir build/linux-x64-asan --output-on-failure --parallel 1 \
+            -R '^(e2e_vjit_|artifact_halite_vjit$)'
+
+      - name: Repeat runtime start and stop
+        env:
+          ASAN_OPTIONS: detect_leaks=1:abort_on_error=1:halt_on_error=1
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+        run: |
+          ctest --test-dir build/linux-x64-asan --output-on-failure --parallel 1 --repeat until-fail:5 \
+            -R '^e2e_vjit_(runtime|shutdown)$'
+
+  sanitize-linux-tsan:
+    name: linux-x64-tsan
+    needs: [changes, format]
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 300M
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CCACHE_NOHASHDIR: "true"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Install dependencies
+        run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build g++ ccache libsodium-dev zlib1g-dev libzstd-dev libbrotli-dev luajit libluajit-5.1-dev
+
+      - name: Restore compiler cache
+        id: compiler-cache
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: ccache-${{ runner.os }}-x64-tsan-${{ env.COMPILER_CACHE_VERSION }}
+          restore-keys: |
+            ccache-${{ runner.os }}-x64-tsan-
+
+      - name: Configure
+        run: |
+          cmake --preset linux-x64-tsan \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+
+      - name: Build
+        run: |
+          cmake --build --preset linux-x64-tsan-build --parallel 4 \
+            --target halite_vjit halite_e2e_host
+
+      - name: Save compiler cache
+        if: steps.compiler-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: ccache-${{ runner.os }}-x64-tsan-${{ env.COMPILER_CACHE_VERSION }}
+
+      - name: Test
+        env:
+          TSAN_OPTIONS: halt_on_error=1:second_deadlock_stack=1
+        run: |
+          sudo sysctl -w vm.mmap_rnd_bits=28 || true
+          setarch "$(uname -m)" -R ctest --test-dir build/linux-x64-tsan --output-on-failure --parallel 1 \
+            -R '^(e2e_vjit_|artifact_halite_vjit$)'
+
+  package:
+    needs: [changes, version, build-windows, build-linux, linux-arm, test-windows, test-linux]
+    if: needs.changes.outputs.code == 'true' && github.event_name != 'pull_request'
+    runs-on: windows-2022
+    timeout-minutes: 20
+    outputs:
+      version: ${{ needs.version.outputs.value }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Download Windows x64 binaries
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: windows-x64-baseline-module-*
+          merge-multiple: true
+          path: artifacts/windows/x64
+
+      - name: Download Windows x86 binaries
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: windows-x86-baseline-module-*
+          merge-multiple: true
+          path: artifacts/windows/x86
+
+      - name: Download Linux x64 binaries
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: linux-x64-baseline-module-*
+          merge-multiple: true
+          path: artifacts/linux/x64
+
+      - name: Download Linux x86 binaries
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: linux-x86-baseline-module-*
+          merge-multiple: true
+          path: artifacts/linux/x86
+
+      - name: Download Linux arm64 binaries
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: linux-arm64-baseline-module-*
+          merge-multiple: true
+          path: artifacts/linux/arm64
+
+      - name: Download Linux arm binaries
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: linux-arm-baseline-module-*
+          merge-multiple: true
+          path: artifacts/linux/arm
+
+      - name: Stage package
+        shell: pwsh
+        run: |
+          $version = "${{ needs.version.outputs.value }}"
+          $root = "halite-$version"
+          $stage = "dist/$root"
+          if (Test-Path -LiteralPath "dist") {
+            Remove-Item -LiteralPath "dist" -Recurse -Force
+          }
+
+          function Find-Output($name) {
+            $hits = @(Get-ChildItem -LiteralPath "artifacts" -Recurse -File |
+              Where-Object { $_.Name -eq $name })
+            if ($hits.Count -ne 1) {
+              throw "expected exactly one $name in artifacts, found $($hits.Count)"
+            }
+            return $hits[0].FullName
+          }
+
+          function Place($src, $dstRel) {
+            $dst = Join-Path $stage $dstRel
+            $dir = Split-Path $dst -Parent
+            if (-not (Test-Path -LiteralPath $dir)) {
+              New-Item -ItemType Directory -Path $dir -Force | Out-Null
+            }
+            Copy-Item -LiteralPath $src -Destination $dst -Force
+          }
+
+          foreach ($target in @("v51", "v52", "v53", "v54", "v55", "vjit", "vluau")) {
+            Place (Find-Output "halite_${target}_win64.dll") "windows/x64/halite_${target}_win64.dll"
+            Place (Find-Output "halite_${target}_win86.dll") "windows/x86/halite_${target}_win86.dll"
+            Place (Find-Output "halite_${target}_linux64.so") "linux/x64/halite_${target}_linux64.so"
+            Place (Find-Output "halite_${target}_linux86.so") "linux/x86/halite_${target}_linux86.so"
+            Place (Find-Output "halite_${target}_linuxarm64.so") "linux/arm64/halite_${target}_linuxarm64.so"
+            Place (Find-Output "halite_${target}_linuxarm.so") "linux/arm/halite_${target}_linuxarm.so"
+          }
+
+          Copy-Item -LiteralPath "README.md" -Destination "$stage/README.md" -Force
+          Copy-Item -LiteralPath "LICENSE" -Destination "$stage/LICENSE" -Force
+          Copy-Item -LiteralPath "NOTICE" -Destination "$stage/NOTICE" -Force
+          Copy-Item -LiteralPath "THIRD_PARTY_NOTICES.md" -Destination "$stage/THIRD_PARTY_NOTICES.md" -Force
+
+          Compress-Archive -Path $stage -DestinationPath "dist/$root.zip" -CompressionLevel Optimal
+
+      - name: Normalize package timestamps
+        shell: pwsh
+        run: |
+          $version = "${{ needs.version.outputs.value }}"
+          $zip = (Resolve-Path "dist/halite-$version.zip").Path
+          $temp = "$zip.tmp"
+          if (Test-Path -LiteralPath $temp) {
+            Remove-Item -LiteralPath $temp -Force
+          }
+          Add-Type -AssemblyName System.IO.Compression
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $fixed = [DateTimeOffset]::new(1980, 1, 1, 0, 0, 0, [TimeSpan]::Zero)
+          $source = [System.IO.Compression.ZipFile]::OpenRead($zip)
+          $dest = [System.IO.Compression.ZipFile]::Open($temp, [System.IO.Compression.ZipArchiveMode]::Create)
+          try {
+            foreach ($entry in $source.Entries) {
+              $entryName = $entry.FullName.Replace('\', '/')
+              $new = $dest.CreateEntry($entryName, [System.IO.Compression.CompressionLevel]::Optimal)
+              $new.LastWriteTime = $fixed
+              if ($entry.Length -gt 0) {
+                $reader = $entry.Open()
+                $writer = $new.Open()
+                $reader.CopyTo($writer)
+                $writer.Dispose()
+                $reader.Dispose()
+              }
+            }
+          }
+          finally {
+            $dest.Dispose()
+            $source.Dispose()
+          }
+          Move-Item -LiteralPath $temp -Destination $zip -Force
+
+      - name: Check package
+        shell: pwsh
+        run: |
+          $version = "${{ needs.version.outputs.value }}"
+          $root = "halite-$version"
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zip = (Resolve-Path "dist/$root.zip").Path
+          $archive = [System.IO.Compression.ZipFile]::OpenRead($zip)
+          try {
+            $required = @(
+              "$root/README.md",
+              "$root/LICENSE",
+              "$root/NOTICE",
+              "$root/THIRD_PARTY_NOTICES.md"
+            )
+            foreach ($target in @("v51", "v52", "v53", "v54", "v55", "vjit", "vluau")) {
+              $required += "$root/windows/x64/halite_${target}_win64.dll"
+              $required += "$root/windows/x86/halite_${target}_win86.dll"
+              $required += "$root/linux/x64/halite_${target}_linux64.so"
+              $required += "$root/linux/x86/halite_${target}_linux86.so"
+              $required += "$root/linux/arm64/halite_${target}_linuxarm64.so"
+              $required += "$root/linux/arm/halite_${target}_linuxarm.so"
+            }
+            foreach ($item in $required) {
+              if (-not ($archive.Entries | Where-Object { $_.FullName -eq $item })) {
+                throw "package is missing $item"
+              }
+            }
+          }
+          finally {
+            $archive.Dispose()
+          }
+
+      - name: Upload package
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: halite-${{ needs.version.outputs.value }}
+          path: dist/halite-${{ needs.version.outputs.value }}.zip
+          if-no-files-found: error
+          retention-days: 14

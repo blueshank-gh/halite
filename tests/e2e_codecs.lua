@@ -1,0 +1,278 @@
+assert(halite.codecs ~= nil, "halite.codecs missing")
+assert(halite.codecs.json ~= nil, "halite.codecs.json missing")
+assert(halite.codecs.xml ~= nil, "halite.codecs.xml missing")
+assert(halite.codecs.csv ~= nil, "halite.codecs.csv missing")
+assert(halite.codecs.html ~= nil, "halite.codecs.html missing")
+assert(halite.codecs.form ~= nil, "halite.codecs.form missing")
+assert(type(halite.codecs.json.encode) == "function", "json.encode missing")
+assert(type(halite.codecs.json.decode) == "function", "json.decode missing")
+assert(type(halite.codecs.xml.parse) == "function", "xml.parse missing")
+assert(type(halite.codecs.xml.encode) == "function", "xml.encode missing")
+assert(type(halite.codecs.csv.encode) == "function", "csv.encode missing")
+assert(type(halite.codecs.csv.decode) == "function", "csv.decode missing")
+assert(type(halite.codecs.html.escape) == "function", "html.escape missing")
+assert(type(halite.codecs.form.encode) == "function", "form.encode missing")
+assert(type(halite.codecs.form.decode) == "function", "form.decode missing")
+
+local value = {
+    name = "lua",
+    count = 3,
+    ratio = 0.5,
+    ok = true,
+    tags = { "a", "b", "c" },
+    nested = {
+        deep = { value = 42 },
+        list = { 1, 2, 3 },
+    },
+    empty = {},
+}
+
+local text, err = halite.codecs.json.encode(value)
+assert(type(text) == "string" and err == nil, "json encode failed: " .. tostring(err and err.message))
+local back, decode_err = halite.codecs.json.decode(text)
+assert(back ~= nil and decode_err == nil, "json decode failed: " .. tostring(decode_err and decode_err.message))
+assert(back.name == "lua", "json name")
+assert(back.count == 3, "json count")
+assert(math.abs(back.ratio - 0.5) < 1e-12, "json ratio")
+assert(back.ok == true, "json boolean")
+assert(#back.tags == 3 and back.tags[2] == "b", "json array")
+assert(back.nested.deep.value == 42, "json nested object")
+assert(#back.nested.list == 3 and back.nested.list[3] == 3, "json nested array")
+assert(type(back.empty) == "table" and next(back.empty) == nil, "json empty table becomes object")
+
+assert(halite.codecs.json.encode({ 1, 2, 3 }) == "[1,2,3]", "consecutive integer keys become an array")
+assert(halite.codecs.json.encode({}) == "{}", "empty table becomes an object")
+
+local null_value, null_err = halite.codecs.json.decode("null")
+assert(null_value == nil and null_err == nil, "json null decodes to nil")
+
+local bad_value, bad_err = halite.codecs.json.decode('{"a":')
+assert(bad_value == nil and bad_err ~= nil, "json decode error should be reported")
+
+local mixed_value, mixed_err = halite.codecs.json.encode({ [1.5] = 1 })
+assert(mixed_value == nil and mixed_err ~= nil, "non-string object key should error")
+
+local sparse_value, sparse_err = halite.codecs.json.encode({ [1] = "a", [3] = "c" })
+assert(sparse_value == nil and sparse_err ~= nil, "non-consecutive integer keys should error")
+
+local source = '<root id="7" kind="demo"><item>one &amp; two</item><item><name>x</name></item><empty/></root>'
+local doc, xml_err = halite.codecs.xml.parse(source)
+assert(doc ~= nil and xml_err == nil, "xml parse failed: " .. tostring(xml_err and xml_err.message))
+assert(doc.name == "root", "xml root name")
+assert(doc.attributes.id == "7", "xml attribute id")
+assert(doc.attributes.kind == "demo", "xml attribute kind")
+assert(#doc.children == 3, "xml child count")
+assert(doc.children[1].name == "item", "xml first child")
+assert(doc.children[1].text == "one & two", "xml entity text: " .. tostring(doc.children[1].text))
+assert(doc.children[2].children[1].name == "name", "xml nested child")
+assert(doc.children[2].children[1].text == "x", "xml nested text")
+assert(doc.children[3].name == "empty", "xml self closing child")
+assert(doc.children[3].text == "" and #doc.children[3].children == 0, "xml empty child")
+assert(type(doc.text) == "string", "xml text field present")
+
+local encoded, encode_err = halite.codecs.xml.encode(doc)
+assert(type(encoded) == "string" and encode_err == nil, "xml encode failed: " .. tostring(encode_err and encode_err.message))
+local again, again_err = halite.codecs.xml.parse(encoded)
+assert(again ~= nil and again_err == nil, "xml reparse failed: " .. tostring(again_err and again_err.message))
+assert(again.name == "root", "xml round-trip root")
+assert(again.attributes.id == "7" and again.attributes.kind == "demo", "xml round-trip attributes")
+assert(#again.children == 3, "xml round-trip child count")
+assert(again.children[1].text == "one & two", "xml round-trip text")
+assert(again.children[2].children[1].text == "x", "xml round-trip nested text")
+assert(again.children[3].name == "empty" and #again.children[3].children == 0, "xml round-trip empty child")
+
+local entities, entity_err = halite.codecs.xml.parse('<r a="&quot;q&quot; &amp; &apos;a&apos;">&lt;x&gt;</r>')
+assert(entities ~= nil and entity_err == nil, "xml entities parse failed")
+assert(entities.attributes.a == '"q" & \'a\'', "xml attribute entities: " .. tostring(entities.attributes.a))
+assert(entities.text == "<x>", "xml text entities: " .. tostring(entities.text))
+
+local manual = {
+    name = "note",
+    attributes = { to = "a&b" },
+    text = "x < y",
+    children = { { name = "child", text = "z" } },
+}
+local manual_text, manual_err = halite.codecs.xml.encode(manual)
+assert(type(manual_text) == "string" and manual_err == nil, "xml manual encode failed")
+local manual_back, manual_parse_err = halite.codecs.xml.parse(manual_text)
+assert(manual_back ~= nil and manual_parse_err == nil, "xml manual reparse failed")
+assert(manual_back.name == "note", "xml manual name")
+assert(manual_back.attributes.to == "a&b", "xml manual attribute escaping")
+assert(manual_back.text == "x < y", "xml manual text escaping")
+assert(manual_back.children[1].text == "z", "xml manual child")
+
+local doctype, doctype_err = halite.codecs.xml.parse('<!DOCTYPE root><root/>')
+assert(doctype == nil and doctype_err ~= nil, "DOCTYPE should be rejected")
+
+local custom, custom_err = halite.codecs.xml.parse("<r>&custom;</r>")
+assert(custom == nil and custom_err ~= nil, "custom entity should be rejected")
+
+local mismatched, mismatched_err = halite.codecs.xml.parse("<a><b></a></b>")
+assert(mismatched == nil and mismatched_err ~= nil, "mismatched tags should be rejected")
+
+local hex_text = assert(halite.codecs.hex.encode("\0\1\2\255"))
+assert(hex_text == "000102ff", "hex encode: " .. tostring(hex_text))
+assert(halite.codecs.hex.decode(hex_text) == "\0\1\2\255", "hex decode")
+local bad_hex, bad_hex_err = halite.codecs.hex.decode("0g")
+assert(bad_hex == nil and bad_hex_err ~= nil, "hex invalid character")
+local odd_hex, odd_hex_err = halite.codecs.hex.decode("abc")
+assert(odd_hex == nil and odd_hex_err ~= nil, "hex odd length")
+
+local base64_text = assert(halite.codecs.base64.encode("hello"))
+assert(base64_text == "aGVsbG8=", "base64 encode: " .. tostring(base64_text))
+assert(halite.codecs.base64.decode(base64_text) == "hello", "base64 decode")
+assert(halite.codecs.base64.decode("aGVsbG8") == "hello", "base64 unpadded decode")
+local bad_base64, bad_base64_err = halite.codecs.base64.decode("!!!!")
+assert(bad_base64 == nil and bad_base64_err ~= nil, "base64 invalid character")
+local bad_padding, bad_padding_err = halite.codecs.base64.decode("aGVsbG8=x")
+assert(bad_padding == nil and bad_padding_err ~= nil, "base64 invalid padding")
+
+local base64_hex = assert(halite.codecs.base64.xencode("000102ff"))
+assert(base64_hex == "AAEC/w==", "base64 xencode: " .. tostring(base64_hex))
+assert(halite.codecs.base64.xdecode(base64_hex) == "000102ff", "base64 xdecode")
+local bad_xencode, bad_xencode_err = halite.codecs.base64.xencode("zz")
+assert(bad_xencode == nil and bad_xencode_err ~= nil, "base64 xencode invalid hex")
+
+for length = 0, 8 do
+    local sample = ("\0\1\2\3\4\5\6\7"):sub(1, length)
+    assert(halite.codecs.hex.decode(assert(halite.codecs.hex.encode(sample))) == sample, "hex round trip")
+    assert(halite.codecs.base64.decode(assert(halite.codecs.base64.encode(sample))) == sample, "base64 round trip")
+end
+
+local pretty, pretty_err = halite.codecs.json.encode({ a = 1, b = { 2, 3 } }, { pretty = true })
+assert(type(pretty) == "string" and pretty_err == nil, "json pretty encode failed")
+assert(pretty:find("\n", 1, true) ~= nil, "pretty encode should contain newlines")
+assert(pretty:find('\n  "a"', 1, true) ~= nil, "pretty encode should indent two spaces")
+local pretty_back, pretty_back_err = halite.codecs.json.decode(pretty)
+assert(pretty_back ~= nil and pretty_back_err == nil, "pretty round trip failed")
+assert(pretty_back.a == 1 and pretty_back.b[1] == 2 and pretty_back.b[2] == 3, "pretty round trip value")
+
+local sorted = halite.codecs.json.encode({ b = 1, a = 2, c = { z = 1, y = 2 } }, { sort_keys = true })
+assert(sorted == '{"a":2,"b":1,"c":{"y":2,"z":1}}', "sorted encoding: " .. tostring(sorted))
+assert(halite.codecs.json.encode({ b = 1, a = 2 }) == '{"a":2,"b":1}', "default encoding remains sorted")
+local unordered, unordered_err = halite.codecs.json.encode({ b = 1, a = 2, d = 4, c = 3 }, { sort_keys = false })
+assert(type(unordered) == "string" and unordered_err == nil, "unsorted encoding failed")
+local unordered_back = halite.codecs.json.decode(unordered)
+assert(unordered_back.a == 2 and unordered_back.b == 1 and unordered_back.c == 3 and unordered_back.d == 4, "unsorted round trip")
+
+local function nested_json(depth)
+    return string.rep("[", depth) .. "0" .. string.rep("]", depth)
+end
+
+local shallow, shallow_err = halite.codecs.json.decode(nested_json(100))
+assert(shallow ~= nil and shallow_err == nil, "json under the depth limit should decode")
+local deep, deep_err = halite.codecs.json.decode(nested_json(200))
+assert(deep == nil and type(deep_err) == "table", "json over the depth limit should fail")
+assert(deep_err.message:find("depth limit", 1, true) ~= nil, "depth limit message: " .. tostring(deep_err.message))
+local raised, raised_err = halite.codecs.json.decode(nested_json(200), { depth_limit = 256 })
+assert(raised ~= nil and raised_err == nil, "raised depth limit should decode")
+local limited, limited_err = halite.codecs.json.decode(nested_json(11), { depth_limit = 10 })
+assert(limited == nil and limited_err ~= nil, "custom depth limit should reject")
+local bad_depth, bad_depth_err = halite.codecs.json.decode("[1]", { depth_limit = 0 })
+assert(bad_depth == nil and bad_depth_err ~= nil, "invalid depth limit should fail")
+
+local big_padding = string.rep(" ", 9 * 1024 * 1024)
+local big_value, big_err = halite.codecs.json.decode(big_padding)
+assert(big_value == nil and type(big_err) == "table", "oversized json should be rejected")
+assert(big_err.message:find("size limit", 1, true) ~= nil, "json size limit message: " .. tostring(big_err.message))
+local small_value, small_err = halite.codecs.json.decode('{"a":1}', { max_input_bytes = 4 })
+assert(small_value == nil and small_err ~= nil, "custom json input cap should reject")
+local capped_value, capped_err = halite.codecs.json.decode('{"a":1}', { max_input_bytes = 64 })
+assert(capped_value ~= nil and capped_err == nil and capped_value.a == 1, "custom json input cap should allow")
+
+local csv_text = assert(halite.codecs.csv.encode({
+    { "name", "note" },
+    { "Ada", "a,b" },
+    { "Bob", "line\nbreak" },
+    { "Q", 'say "hi"' },
+}))
+assert(
+    csv_text == 'name,note\r\nAda,"a,b"\r\nBob,"line\nbreak"\r\nQ,"say ""hi"""\r\n',
+    "csv encode quoting: " .. tostring(csv_text)
+)
+local csv_rows = assert(halite.codecs.csv.decode(csv_text))
+assert(#csv_rows == 4, "csv row count: " .. tostring(#csv_rows))
+assert(csv_rows[1][1] == "name" and csv_rows[1][2] == "note", "csv header cells")
+assert(csv_rows[2][1] == "Ada" and csv_rows[2][2] == "a,b", "csv comma cell")
+assert(csv_rows[3][2] == "line\nbreak", "csv embedded newline")
+assert(csv_rows[4][2] == 'say "hi"', "csv escaped quote")
+
+local csv_empty = assert(halite.codecs.csv.decode(""))
+assert(type(csv_empty) == "table" and #csv_empty == 0, "empty csv should decode to empty rows")
+local csv_lf = assert(halite.codecs.csv.decode("a,b\n1,2\n"))
+assert(#csv_lf == 2 and csv_lf[2][1] == "1" and csv_lf[2][2] == "2", "csv lf decoding")
+local csv_bom = assert(halite.codecs.csv.decode("\239\187\191a,b\r\n1,2\r\n"))
+assert(csv_bom[1][1] == "a" and csv_bom[2][2] == "2", "csv bom decoding")
+
+local csv_people = assert(halite.codecs.csv.decode("name,age\r\nAda,36\r\nBob\r\n", { header = true }))
+assert(#csv_people == 2, "csv header row count")
+assert(csv_people[1].name == "Ada" and csv_people[1].age == "36", "csv header values")
+assert(type(csv_people[1].age) == "string", "csv values must remain strings")
+assert(csv_people[2].name == "Bob" and csv_people[2].age == "", "csv missing cell defaults to empty string")
+
+local csv_header_rows = assert(halite.codecs.csv.encode({ { "Ada", "36" }, { "Bob" } }, { header = { "name", "age" } }))
+assert(csv_header_rows == "name,age\r\nAda,36\r\nBob,\r\n", "csv header array encoding: " .. tostring(csv_header_rows))
+local csv_header_maps = assert(halite.codecs.csv.encode({
+    { name = "Ada", age = "36" },
+    { name = "Bob" },
+}, { header = { "name", "age" } }))
+assert(csv_header_maps == csv_header_rows, "csv header map encoding: " .. tostring(csv_header_maps))
+local csv_round_trip = assert(halite.codecs.csv.decode(csv_header_maps, { header = true }))
+assert(csv_round_trip[1].name == "Ada" and csv_round_trip[2].age == "", "csv header round trip")
+
+local csv_semicolon = assert(halite.codecs.csv.encode({ { "a;b", "c" } }, { delimiter = ";" }))
+assert(csv_semicolon == '"a;b";c\r\n', "csv custom delimiter: " .. tostring(csv_semicolon))
+local csv_semicolon_back = assert(halite.codecs.csv.decode(csv_semicolon, { delimiter = ";" }))
+assert(csv_semicolon_back[1][1] == "a;b" and csv_semicolon_back[1][2] == "c", "csv custom delimiter decoding")
+
+local unterminated_csv, unterminated_csv_err = halite.codecs.csv.decode('"unterminated')
+assert(unterminated_csv == nil and type(unterminated_csv_err) == "table", "unterminated csv quote should fail")
+local trailing_csv, trailing_csv_err = halite.codecs.csv.decode('"a"x')
+assert(trailing_csv == nil and type(trailing_csv_err) == "table", "csv trailing quote text should fail")
+local bare_quote_csv, bare_quote_csv_err = halite.codecs.csv.decode('a"b')
+assert(bare_quote_csv == nil and type(bare_quote_csv_err) == "table", "csv quote in unquoted field should fail")
+local duplicate_header, duplicate_header_err = halite.codecs.csv.decode("a,a\n1,2\n", { header = true })
+assert(duplicate_header == nil and type(duplicate_header_err) == "table", "duplicate csv header should fail")
+local extra_header, extra_header_err = halite.codecs.csv.decode("a,b\n1,2,3\n", { header = true })
+assert(extra_header == nil and type(extra_header_err) == "table", "csv extra column should fail")
+local bad_csv_value, bad_csv_value_err = halite.codecs.csv.encode({ { 1 } })
+assert(bad_csv_value == nil and type(bad_csv_value_err) == "table", "csv non-string value should fail")
+local bad_delimiter, bad_delimiter_err = halite.codecs.csv.encode({ { "a" } }, { delimiter = "::" })
+assert(bad_delimiter == nil and type(bad_delimiter_err) == "table", "csv invalid delimiter should fail")
+local bad_header, bad_header_err = halite.codecs.csv.encode({ { "a" } }, { header = { "x", "x" } })
+assert(bad_header == nil and type(bad_header_err) == "table", "csv duplicate header option should fail")
+local too_many_columns, too_many_columns_err = halite.codecs.csv.decode(string.rep("a,", 1024) .. "a")
+assert(too_many_columns == nil and type(too_many_columns_err) == "table", "csv column limit should reject")
+local too_many_rows, too_many_rows_err = halite.codecs.csv.decode(string.rep("\n", 100001))
+assert(too_many_rows == nil and type(too_many_rows_err) == "table", "csv row limit should reject")
+local large_csv, large_csv_err = halite.codecs.csv.decode(string.rep("a", 8 * 1024 * 1024 + 1))
+assert(large_csv == nil and type(large_csv_err) == "table", "csv input limit should reject")
+
+local html_text = assert(halite.codecs.html.escape([[<a href="x" title='y'>&</a>]]))
+assert(html_text == "&lt;a href=&quot;x&quot; title=&#39;y&#39;&gt;&amp;&lt;/a&gt;", "html escape: " .. tostring(html_text))
+assert(halite.codecs.html.escape("plain") == "plain", "html escape plain")
+assert(halite.codecs.html.escape("") == "", "html escape empty")
+local bad_html, bad_html_err = halite.codecs.html.escape(123)
+assert(bad_html == nil and type(bad_html_err) == "table", "html escape non-string should fail")
+local large_html, large_html_err = halite.codecs.html.escape(string.rep("a", 8 * 1024 * 1024 + 1))
+assert(large_html == nil and type(large_html_err) == "table", "html escape input limit should fail")
+
+local form_text = assert(halite.codecs.form.encode({ name = "Ada Lovelace", note = "a+b&c=d" }))
+assert(form_text == "name=Ada+Lovelace&note=a%2Bb%26c%3Dd", "form encode: " .. tostring(form_text))
+assert(halite.codecs.form.encode({}) == "", "form encode empty")
+local form_values, form_err = halite.codecs.form.decode(form_text)
+assert(form_values ~= nil and form_err == nil, "form decode failed: " .. tostring(form_err and form_err.message))
+assert(form_values.name == "Ada Lovelace" and form_values.note == "a+b&c=d", "form decode values")
+local duplicate_form = assert(halite.codecs.form.decode("a=1&a=2&flag&&=empty&x=%E2%9C%93"))
+assert(duplicate_form.a == "2", "form duplicate last value wins")
+assert(duplicate_form.flag == "", "form flag value")
+assert(duplicate_form[""] == "empty", "form empty key value")
+assert(duplicate_form.x == "\226\156\147", "form percent decoding")
+local bad_form, bad_form_err = halite.codecs.form.decode("a=%zz")
+assert(bad_form == nil and type(bad_form_err) == "table" and bad_form_err.code == "invalid_form", "form malformed escape")
+local bad_form_value, bad_form_value_err = halite.codecs.form.encode({ a = 1 })
+assert(bad_form_value == nil and type(bad_form_value_err) == "table", "form non-string value should fail")
+local bad_form_key, bad_form_key_err = halite.codecs.form.encode({ [1] = "x" })
+assert(bad_form_key == nil and type(bad_form_key_err) == "table", "form non-string key should fail")
+
+print("E2E_CODECS_OK")

@@ -1,0 +1,71 @@
+# Build output
+/build/
+/build-*/
+/bin/
+/bin-int/
+/out/
+/dist/
+CMakeFiles/
+CMakeCache.txt
+CMakeUserPresets.json
+cmake_install.cmake
+CTestTestfile.cmake
+compile_commands.json
+
+# Visual Studio
+/.vs/
+/.vscode/
+*.sln
+*.vcxproj
+*.vcxproj.filters
+*.vcxproj.user
+*.user
+*.suo
+
+# Object files, libraries, symbols
+*.obj
+*.o
+*.so
+*.dll
+*.lib
+*.a
+*.exp
+*.pdb
+*.ilk
+*.idb
+*.ipdb
+*.tlog
+
+# Logs and dumps
+*.log
+*.dmp
+*.tmp
+
+# Local tooling state
+/.cache/
+/.clangd/
+/.poc-status.json
+
+# Packaging
+*.zip
+/_vcpkg/
+
+# OS junk
+Thumbs.db
+desktop.ini
+
+# Local tools and test artifacts
+/vswhere.exe
+/test-runtimes/
+/test-tmp/
+*.ps1
+*.bat
+*.sh
+!tests/build_runtimes.ps1
+!tests/build_runtimes.sh
+
+# Local wiki checkout
+/wiki/
+
+# CTest scratch
+/Testing/

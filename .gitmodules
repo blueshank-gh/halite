@@ -1,0 +1,13 @@
+[submodule "third_party/dyn_sol"]
+	path = third_party/dyn_sol
+	url = https://github.com/blueshank-gh/dyn_sol.git
+	branch = develop
+[submodule "third_party/nlohmann_json"]
+	path = third_party/nlohmann_json
+	url = https://github.com/nlohmann/json.git
+[submodule "third_party/tomlplusplus"]
+	path = third_party/tomlplusplus
+	url = https://github.com/marzer/tomlplusplus.git
+[submodule "third_party/fkyaml"]
+	path = third_party/fkyaml
+	url = https://github.com/fktn-k/fkYAML.git
