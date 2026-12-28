@@ -16,6 +16,10 @@ Halite is a Lua-agnostic storage library.\
 Exposes application-level storage to Lua and keeps the storage core in C++.\
 Providing runtime dispatch, filesystem access, pipes, key-value and SQLite storage, binary buffers, codecs, hashing, compression, archives, and optional libsodium helpers.
 
+> [!CAUTION]
+> Halite by design brings risks.\
+> I do not recommend using this on game servers!
+
 > [!WARNING]
 > Halite is in early development.\
 > No `halite.*` module is feature-complete, and breaking changes are expected.
