@@ -306,8 +306,7 @@ namespace halite
             if (state)
             {
                 const int status = state->status.load(std::memory_order_acquire);
-                if ((status == 1 || status == 2)
-                    && (state->closed.load(std::memory_order_acquire) || state->dispatched.load(std::memory_order_acquire)))
+                if ((status == 1 || status == 2) && state->dispatched.load(std::memory_order_acquire))
                 {
                     const int top = lua_gettop(L);
                     lua_pushvalue(L, 1);
@@ -515,8 +514,7 @@ namespace halite
             for (;;)
             {
                 const int status = state->status.load(std::memory_order_acquire);
-                const bool closed = state->closed.load(std::memory_order_acquire);
-                if ((status == 1 || status == 2) && (closed || state->dispatched.load(std::memory_order_acquire)))
+                if ((status == 1 || status == 2) && state->dispatched.load(std::memory_order_acquire))
                 {
                     if (status == 1)
                     {
@@ -525,7 +523,7 @@ namespace halite
                     push_operation_error(L, *state, true);
                     return 2;
                 }
-                if (status == 0 && (closed || state->cancelled.load(std::memory_order_acquire)))
+                if (state->closed.load(std::memory_order_acquire) || state->cancelled.load(std::memory_order_acquire))
                 {
                     lua_pushnil(L);
                     push_error_table(L, "closed", "operation is closed", state->module.c_str());
@@ -539,8 +537,7 @@ namespace halite
                 }
                 pump_runtime_once(L);
                 const int after = state->status.load(std::memory_order_acquire);
-                const bool closed_after = state->closed.load(std::memory_order_acquire);
-                if ((after == 1 || after == 2) && (closed_after || state->dispatched.load(std::memory_order_acquire)))
+                if ((after == 1 || after == 2) && state->dispatched.load(std::memory_order_acquire))
                 {
                     if (after == 1)
                     {
@@ -549,7 +546,7 @@ namespace halite
                     push_operation_error(L, *state, true);
                     return 2;
                 }
-                if (after == 0 && (closed_after || state->cancelled.load(std::memory_order_acquire)))
+                if (state->closed.load(std::memory_order_acquire) || state->cancelled.load(std::memory_order_acquire))
                 {
                     lua_pushnil(L);
                     push_error_table(L, "closed", "operation is closed", state->module.c_str());
@@ -1466,8 +1463,7 @@ namespace halite
             return 2;
         }
         const int status = state->status.load(std::memory_order_acquire);
-        const bool closed = state->closed.load(std::memory_order_acquire);
-        if ((status == 1 || status == 2) && closed)
+        if ((status == 1 || status == 2) && state->dispatched.load(std::memory_order_acquire))
         {
             if (status == 1)
             {
@@ -1476,7 +1472,7 @@ namespace halite
             push_operation_error(L, *state, true);
             return 2;
         }
-        if (status == 0 && (closed || state->cancelled.load(std::memory_order_acquire)))
+        if (state->closed.load(std::memory_order_acquire) || state->cancelled.load(std::memory_order_acquire))
         {
             lua_pushnil(L);
             push_error_table(L, "closed", "operation is closed", state->module.c_str());
@@ -1558,7 +1554,7 @@ namespace halite
             lua_pushstring(L, "invalid_argument");
             return 2;
         }
-        if (state->closed.load(std::memory_order_acquire) || state->status.load(std::memory_order_acquire) != 0)
+        if (state->closed.load(std::memory_order_acquire) || state->dispatched.load(std::memory_order_acquire))
         {
             lua_pushboolean(L, 0);
             return 1;
@@ -1594,11 +1590,11 @@ namespace halite
             lua_pushboolean(L, 0);
             return 1;
         }
-        state->closed.store(true, std::memory_order_release);
-        if (state->status.load(std::memory_order_acquire) == 0)
+        if (!state->dispatched.load(std::memory_order_acquire))
         {
             state->cancelled.store(true, std::memory_order_release);
         }
+        state->closed.store(true, std::memory_order_release);
         if (std::shared_ptr<Runtime> runtime = state->runtime.lock())
         {
             runtime->release_operation_refs(L, *state);
@@ -1637,11 +1633,11 @@ namespace halite
             return 2;
         }
         const int status = state->status.load(std::memory_order_acquire);
-        if (status == 1)
+        if (state->dispatched.load(std::memory_order_acquire) && status == 1)
         {
             lua_pushstring(L, "done");
         }
-        else if (status == 2)
+        else if (state->dispatched.load(std::memory_order_acquire) && status == 2)
         {
             lua_pushstring(L, "error");
         }
