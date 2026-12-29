@@ -178,16 +178,18 @@ namespace halite
             std::shared_ptr<PipeStreamState> stream;
         };
 
-        int pipe_fail(lua_State* L, const std::string& code, const std::string& message)
+        int pipe_fail(lua_State* L, const std::string& code, const std::string&)
         {
             lua_pushnil(L);
-            push_error_table(L, code.c_str(), message, "pipe");
+            lua_pushlstring(L, code.data(), code.size());
             return 2;
         }
 
         int pipe_fail_error(lua_State* L, const Error& error)
         {
-            return pipe_fail(L, error.code, error.message);
+            lua_pushnil(L);
+            push_error_table(L, error.code.c_str(), error.message, "pipe");
+            return 2;
         }
 
         int release_pipe_fail(lua_State* L, OpOptions& options, const std::string& message)
@@ -196,9 +198,19 @@ namespace halite
             return pipe_fail(L, "invalid_argument", message);
         }
 
-        int release_pipe_fail_error(lua_State* L, OpOptions& options, const Error& error)
+        int release_pipe_fail_code(lua_State* L, OpOptions& options, const std::string& code)
         {
             release_op_options(L, options);
+            return pipe_fail(L, code, code);
+        }
+
+        int release_pipe_fail_sync(lua_State* L, OpOptions& options, const Error& error)
+        {
+            release_op_options(L, options);
+            if (error.code == "invalid_argument" || error.code == "closed" || error.code == "queue_full")
+            {
+                return pipe_fail(L, error.code, error.message);
+            }
             return pipe_fail_error(L, error);
         }
 
@@ -295,7 +307,7 @@ namespace halite
             std::shared_ptr<OperationState> state = make_operation(L, "pipe", options, std::move(push));
             if (!state)
             {
-                return pipe_fail(L, "closed", "runtime is closed");
+                return pipe_fail(L, "no runtime", "no runtime");
             }
             std::string code;
             std::string message;
@@ -1496,13 +1508,13 @@ namespace halite
             Error error;
             if (!make_pipe_name(path, name, error))
             {
-                return release_pipe_fail_error(L, options, error);
+                return release_pipe_fail_sync(L, options, error);
             }
             HANDLE raw = INVALID_HANDLE_VALUE;
             error = create_named_pipe_handle(name, mode, raw);
             if (!error.ok())
             {
-                return release_pipe_fail_error(L, options, error);
+                return release_pipe_fail_sync(L, options, error);
             }
             WinHandle holder(raw);
             if (options.async)
@@ -1538,7 +1550,7 @@ namespace halite
                 error = connect_named_pipe(holder.value, control);
                 if (!error.ok())
                 {
-                    return release_pipe_fail_error(L, options, error);
+                    return release_pipe_fail_sync(L, options, error);
                 }
                 auto stream = std::make_shared<PipeStreamState>();
                 stream->handle = holder.release();
@@ -1553,7 +1565,7 @@ namespace halite
             Error error = create_fifo_path(path, replace, native_path, created);
             if (!error.ok())
             {
-                return release_pipe_fail_error(L, options, error);
+                return release_pipe_fail_sync(L, options, error);
             }
             auto cleanup = std::make_shared<FifoCleanup>();
             if (created)
@@ -1587,7 +1599,7 @@ namespace halite
                 error = open_posix_endpoint(path, mode, control, result->stream);
                 if (!error.ok())
                 {
-                    return release_pipe_fail_error(L, options, error);
+                    return release_pipe_fail_sync(L, options, error);
                 }
                 cleanup->release();
                 return push(L);
@@ -1627,13 +1639,13 @@ namespace halite
             Error error;
             if (!make_pipe_name(path, name, error))
             {
-                return release_pipe_fail_error(L, options, error);
+                return release_pipe_fail_sync(L, options, error);
             }
             HANDLE raw = INVALID_HANDLE_VALUE;
             error = open_named_pipe_handle(name, mode, raw);
             if (!error.ok())
             {
-                return release_pipe_fail_error(L, options, error);
+                return release_pipe_fail_sync(L, options, error);
             }
             auto stream = std::make_shared<PipeStreamState>();
             stream->handle = raw;
@@ -1651,7 +1663,7 @@ namespace halite
             Error error = validate_fifo_path(path, native_path);
             if (!error.ok())
             {
-                return release_pipe_fail_error(L, options, error);
+                return release_pipe_fail_sync(L, options, error);
             }
             if (options.async)
             {
@@ -1679,7 +1691,7 @@ namespace halite
                 error = open_posix_endpoint(path, mode, control, result->stream);
                 if (!error.ok())
                 {
-                    return release_pipe_fail_error(L, options, error);
+                    return release_pipe_fail_sync(L, options, error);
                 }
                 return push(L);
             }
@@ -1724,7 +1736,7 @@ namespace halite
             const Error error = pipe_remove_impl(path, missing_ok);
             if (!error.ok())
             {
-                return release_pipe_fail_error(L, options, error);
+                return release_pipe_fail_sync(L, options, error);
             }
             *result = true;
             return push(L);
@@ -1752,6 +1764,10 @@ namespace halite
             if (!stream->can_read)
             {
                 return release_pipe_fail(L, options, "stream is not readable");
+            }
+            if (stream->closed.load(std::memory_order_acquire))
+            {
+                return release_pipe_fail_code(L, options, "closed");
             }
             long long timeout_ms = 0;
             bool present = false;
@@ -1783,7 +1799,7 @@ namespace halite
             const Error error = pipe_read_impl(*stream, static_cast<std::size_t>(max_bytes), control, *result);
             if (!error.ok())
             {
-                return release_pipe_fail_error(L, options, error);
+                return release_pipe_fail_sync(L, options, error);
             }
             return push(L);
         }
@@ -1812,6 +1828,10 @@ namespace halite
             if (!stream->can_write)
             {
                 return release_pipe_fail(L, options, "stream is not writable");
+            }
+            if (stream->closed.load(std::memory_order_acquire))
+            {
+                return release_pipe_fail_code(L, options, "closed");
             }
             long long timeout_ms = 0;
             bool present = false;
@@ -1843,7 +1863,7 @@ namespace halite
             const Error error = pipe_write_impl(*stream, *data, control, *result);
             if (!error.ok())
             {
-                return release_pipe_fail_error(L, options, error);
+                return release_pipe_fail_sync(L, options, error);
             }
             return push(L);
         }

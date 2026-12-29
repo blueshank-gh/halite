@@ -168,9 +168,9 @@ local dir_read, dir_read_err = fs.read(root)
 assert(dir_read == nil and dir_read_err.code == "is_directory")
 
 local nul_path, nul_err = fs.read("bad\0path")
-assert(nul_path == nil and nul_err.code == "invalid_argument")
+assert(nul_path == nil and nul_err == "invalid_argument")
 local no_path, no_path_err = fs.write("", "x")
-assert(no_path == nil and no_path_err.code == "invalid_argument")
+assert(no_path == nil and no_path_err == "invalid_argument")
 
 local async_data = util.await(assert(fs.read(binary, { async = true })), 5)
 assert(async_data == "abc")
@@ -183,7 +183,7 @@ assert(async_fail == nil and async_fail_err.code == "not_found")
 local callback_value = nil
 assert(fs.read(binary, {
     async = true,
-    on_complete = function(value)
+    on_response = function(value)
         callback_value = value
     end,
 }))

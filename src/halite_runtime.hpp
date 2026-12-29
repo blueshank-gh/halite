@@ -60,25 +60,24 @@ namespace halite
         // 0 pending, 1 success, 2 error. Written by the worker, read with acquire.
         std::atomic<int> status{ 0 };
         std::atomic<bool> cancelled{ false };
-        std::atomic<bool> completed{ false };
 
         std::function<int(lua_State*)> push_success;
         std::string error_code;
         std::string error_message;
 
         // Owner-thread registry references.
-        int on_complete_ref = LUA_NOREF;
+        int on_response_ref = LUA_NOREF;
         int on_error_ref = LUA_NOREF;
         int await_ref = LUA_NOREF;
 
+        std::atomic<bool> dispatched{ false };
         std::atomic<bool> closed{ false };
-        std::atomic<bool> retired{ false };
     };
 
     struct OpOptions
     {
         bool async = false;
-        int on_complete_ref = LUA_NOREF;
+        int on_response_ref = LUA_NOREF;
         int on_error_ref = LUA_NOREF;
     };
 
@@ -109,7 +108,6 @@ namespace halite
         std::deque<QueuedJob> jobs;
         std::deque<QueuedJob> inline_jobs;
         std::deque<std::shared_ptr<OperationState>> completions;
-        std::vector<std::shared_ptr<OperationState>> retired;
         std::unordered_map<std::uint64_t, std::weak_ptr<OperationState>> operations;
 
         std::vector<std::thread> workers;
@@ -137,12 +135,10 @@ namespace halite
         std::shared_ptr<OperationState> create_operation(const char* module, OpOptions& options, std::function<int(lua_State*)> push_success);
         bool enqueue_operation(const std::shared_ptr<OperationState>& state, Job job, std::string& error_code, std::string& error_message);
         void post_completion(const std::shared_ptr<OperationState>& state);
-        void retire_operation(const std::shared_ptr<OperationState>& state);
         void release_operation_refs(lua_State* L, OperationState& state);
         void remove_operation(std::uint64_t id);
 
         std::size_t pump(lua_State* L, std::size_t max_events);
-        void drain_retired(lua_State* L);
         void dispatch_operation(lua_State* L, OperationState& state);
 
         bool configure(
@@ -193,7 +189,7 @@ namespace halite
     int runtime_on_error(lua_State* L);
 
     int operation_await(lua_State* L);
-    int operation_on_complete(lua_State* L);
+    int operation_on_response(lua_State* L);
     int operation_on_error(lua_State* L);
     int operation_cancel(lua_State* L);
     int operation_close(lua_State* L);

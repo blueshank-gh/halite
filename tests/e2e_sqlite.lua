@@ -36,9 +36,9 @@ local escaped_tricky = assert(db:escape(tricky_text))
 local escaped_row = assert(db:query("SELECT '" .. escaped_tricky .. "' AS value"))
 assert(escaped_row[1].value == tricky_text)
 local escape_bad, escape_bad_err = db:escape(5)
-assert(escape_bad == nil and escape_bad_err.code == "invalid_argument" and escape_bad_err.module == "sqlite")
+assert(escape_bad == nil and escape_bad_err == "invalid_argument")
 escape_bad, escape_bad_err = db:escape("a\0b")
-assert(escape_bad == nil and escape_bad_err.code == "invalid_argument")
+assert(escape_bad == nil and escape_bad_err == "invalid_argument")
 
 local inserted = assert(db:run("INSERT INTO items (name, qty, price, data, note) VALUES (?, ?, ?, ?, ?)", {
     "alpha", 5, 1.5, sqlite.blob("\0\1\2\255"), sqlite.null,
@@ -75,22 +75,27 @@ assert(#none == 0)
 
 local typed = assert(db:query("SELECT ? AS a, ? AS b, ? AS c, ? AS d", { sqlite.null, true, false, 2.5 }))
 assert(typed[1].a == sqlite.null and typed[1].b == 1 and typed[1].c == 0 and typed[1].d == 2.5)
+if math.maxinteger ~= nil then
+    local big_integer = math.maxinteger
+    local big_row = assert(db:query("SELECT ? AS value", { big_integer }))
+    assert(big_row[1].value == big_integer and math.type(big_row[1].value) == "integer")
+end
 
 local limited, limited_err = db:query("SELECT id FROM items ORDER BY id", nil, { max_rows = 2 })
 assert(limited == nil and limited_err.code == "too_many_rows")
 
 local bad, bad_err = db:query("SELECT ?", {})
-assert(bad == nil and bad_err.code == "invalid_argument")
+assert(bad == nil and bad_err == "invalid_argument")
 bad, bad_err = db:query("SELECT :x", { y = 1 })
-assert(bad == nil and bad_err.code == "invalid_argument")
+assert(bad == nil and bad_err == "invalid_argument")
 bad, bad_err = db:query("SELECT 1", { [1] = 1, x = 2 })
-assert(bad == nil and bad_err.code == "invalid_argument")
+assert(bad == nil and bad_err == "invalid_argument")
 bad, bad_err = db:query("SELEC nope")
 assert(bad == nil and bad_err.code == "sql_error" and type(bad_err.message) == "string")
 bad, bad_err = db:query("SELECT 1; SELECT 2")
-assert(bad == nil and bad_err.code == "invalid_argument")
+assert(bad == nil and bad_err == "invalid_argument")
 bad, bad_err = db:query("   ")
-assert(bad == nil and bad_err.code == "invalid_argument")
+assert(bad == nil and bad_err == "invalid_argument")
 
 assert(db:exec("INSERT INTO tags (item_id, tag) VALUES (1, 'red'); INSERT INTO tags (item_id, tag) VALUES (1, 'round');") == true)
 bad, bad_err = db:run("INSERT INTO tags (item_id, tag) VALUES (999, 'ghost')")
@@ -120,7 +125,7 @@ assert(#selected >= 2 and selected[1].name == "prep1" and selected[1].qty == 10)
 assert(select_statement:close() == true)
 assert(select_statement:close() == false)
 local closed_select, closed_select_err = select_statement:query({ 1 })
-assert(closed_select == nil and closed_select_err.code == "closed")
+assert(closed_select == nil and closed_select_err == "closed")
 assert(select_statement:param_count() == 1 and select_statement:column_count() == 2)
 assert(statement:close() == true)
 
@@ -130,9 +135,9 @@ assert(closed_db:close() == true)
 assert(closed_db:close() == false)
 assert(closed_db:is_open() == false)
 local after_close, after_close_err = closed_db:query("SELECT 1")
-assert(after_close == nil and after_close_err.code == "closed")
+assert(after_close == nil and after_close_err == "closed")
 local stmt_after, stmt_after_err = open_statement:query()
-assert(stmt_after == nil and stmt_after_err.code == "closed")
+assert(stmt_after == nil and stmt_after_err == "closed")
 assert(open_statement:is_closed() == true)
 assert(open_statement:close() == true)
 
@@ -151,7 +156,7 @@ async_stmt:close()
 local callback_rows = nil
 assert(db:query("SELECT name FROM items WHERE id = 2", nil, {
     async = true,
-    on_complete = function(value)
+    on_response = function(value)
         callback_rows = value
     end,
 }))
@@ -210,7 +215,7 @@ assert(db:interrupt() == true)
 assert(db:close() == true)
 assert(db:interrupt() == false)
 local closed_escape, closed_escape_err = db:escape("x")
-assert(closed_escape == nil and closed_escape_err.code == "closed" and closed_escape_err.module == "sqlite")
+assert(closed_escape == nil and closed_escape_err == "closed")
 
 local root = assert(fs.temp({ directory = true }))
 local path = fs.path.join(root, "app.sqlite")
@@ -233,14 +238,14 @@ local read_only_missing, read_only_err = sqlite.open(fs.path.join(root, "absent.
 assert(read_only_missing == nil and read_only_err.code == "open_error")
 
 local bad_open, bad_open_err = sqlite.open(path, { journal_mode = "bogus" })
-assert(bad_open == nil and bad_open_err.code == "invalid_argument")
+assert(bad_open == nil and bad_open_err == "invalid_argument")
 bad_open, bad_open_err = sqlite.open(path, { read_only = "yes" })
-assert(bad_open == nil and bad_open_err.code == "invalid_argument")
+assert(bad_open == nil and bad_open_err == "invalid_argument")
 bad_open, bad_open_err = sqlite.open("")
-assert(bad_open == nil and bad_open_err.code == "invalid_argument")
+assert(bad_open == nil and bad_open_err == "invalid_argument")
 
 local bad_blob, bad_blob_err = sqlite.blob(5)
-assert(bad_blob == nil and bad_blob_err.code == "invalid_argument")
+assert(bad_blob == nil and bad_blob_err == "invalid_argument")
 
 local close_db = assert(sqlite.open(":memory:"))
 local pending = assert(close_db:query("SELECT 1 AS x", nil, { async = true }))

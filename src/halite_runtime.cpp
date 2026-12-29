@@ -94,21 +94,7 @@ namespace halite
             {
                 return;
             }
-            std::shared_ptr<OperationState> state = std::move(box->state);
             box->~OperationBox();
-            if (!state)
-            {
-                return;
-            }
-            if (auto runtime = state->runtime.lock())
-            {
-                runtime->retire_operation(state);
-            }
-            else
-            {
-                state->cancelled.store(true, std::memory_order_release);
-                state->closed.store(true, std::memory_order_release);
-            }
         }
 
         int operation_box_gc(lua_State* L)
@@ -218,11 +204,11 @@ namespace halite
                 push_operation_error(L, state, true);
                 nargs = 2;
             }
-            pcall_callback(L, nargs, 0, "await");
+            pcall_callback(L, nargs, 0, "task");
             lua_settop(L, top);
         }
 
-        void invoke_result_callback(lua_State* L, OperationState& state, int ref, int status)
+        void invoke_result_callback(lua_State* L, OperationState& state, int ref, int status, bool with_nil, bool response_callback)
         {
             const int top = lua_gettop(L);
             lua_rawgeti(L, LUA_REGISTRYINDEX, ref);
@@ -233,11 +219,78 @@ namespace halite
             }
             else
             {
-                push_operation_error(L, state, false);
-                nargs = 1;
+                push_operation_error(L, state, with_nil);
+                nargs = with_nil ? 2 : 1;
             }
-            pcall_callback(L, nargs, 0, "callback");
+            const std::string source = state.module + (response_callback ? " response" : " error");
+            pcall_callback(L, nargs, 0, source.c_str());
             lua_settop(L, top);
+        }
+
+        void push_callback_error_table(lua_State* L, const CallbackError& error);
+
+        void requeue_errors(Runtime& runtime, std::vector<CallbackError>& batch, std::size_t start)
+        {
+            if (start >= batch.size())
+            {
+                return;
+            }
+            std::vector<CallbackError> remaining;
+            remaining.reserve(batch.size() - start);
+            std::size_t bytes = 0;
+            for (std::size_t i = start; i < batch.size(); ++i)
+            {
+                bytes += batch[i].source.size() + batch[i].message.size();
+                remaining.push_back(std::move(batch[i]));
+            }
+            {
+                std::lock_guard<std::mutex> lock(runtime.state_mutex);
+                runtime.errors.insert(runtime.errors.begin(), std::make_move_iterator(remaining.begin()), std::make_move_iterator(remaining.end()));
+                runtime.errors_bytes += bytes;
+            }
+            runtime.state_cv.notify_all();
+        }
+
+        void dispatch_errors(lua_State* L, Runtime& runtime, std::vector<CallbackError>& batch, bool requeue_remaining)
+        {
+            const int handler_ref = runtime.on_error_ref;
+            if (!is_valid_ref(handler_ref))
+            {
+                if (requeue_remaining)
+                {
+                    requeue_errors(runtime, batch, 0);
+                }
+                return;
+            }
+            for (std::size_t i = 0; i < batch.size(); ++i)
+            {
+                if (runtime.on_error_ref != handler_ref)
+                {
+                    if (requeue_remaining)
+                    {
+                        requeue_errors(runtime, batch, i);
+                    }
+                    return;
+                }
+                const int top = lua_gettop(L);
+                lua_rawgeti(L, LUA_REGISTRYINDEX, handler_ref);
+                if (lua_isfunction(L, -1))
+                {
+                    push_callback_error_table(L, batch[i]);
+                    pcall_callback(L, 1, 0, "on_error");
+                }
+                lua_settop(L, top);
+            }
+        }
+
+        void push_errors_table(lua_State* L, const std::vector<CallbackError>& batch)
+        {
+            lua_createtable(L, static_cast<int>(batch.size()), 0);
+            for (std::size_t i = 0; i < batch.size(); ++i)
+            {
+                push_callback_error_table(L, batch[i]);
+                lua_rawseti(L, -2, static_cast<int>(i + 1));
+            }
         }
 
         int operation_await_thunk(lua_State* L)
@@ -250,32 +303,36 @@ namespace halite
                 lua_error(L);
                 return 0;
             }
-            if (!state || state->closed.load() || state->cancelled.load())
+            if (state)
+            {
+                const int status = state->status.load(std::memory_order_acquire);
+                if ((status == 1 || status == 2)
+                    && (state->closed.load(std::memory_order_acquire) || state->dispatched.load(std::memory_order_acquire)))
+                {
+                    const int top = lua_gettop(L);
+                    lua_pushvalue(L, 1);
+                    int nargs = 0;
+                    if (status == 1)
+                    {
+                        nargs = push_operation_success(L, *state);
+                    }
+                    else
+                    {
+                        push_operation_error(L, *state, true);
+                        nargs = 2;
+                    }
+                    pcall_callback(L, nargs, 0, "task");
+                    lua_settop(L, top);
+                    return 0;
+                }
+            }
+            if (!state || state->closed.load(std::memory_order_acquire) || state->cancelled.load(std::memory_order_acquire))
             {
                 const int top = lua_gettop(L);
                 lua_pushvalue(L, 1);
                 lua_pushnil(L);
                 push_error_table(L, "closed", "operation is closed", state ? state->module.c_str() : "halite");
-                pcall_callback(L, 2, 0, "await");
-                lua_settop(L, top);
-                return 0;
-            }
-            const int status = state->status.load(std::memory_order_acquire);
-            if (status == 1 || status == 2)
-            {
-                const int top = lua_gettop(L);
-                lua_pushvalue(L, 1);
-                int nargs = 0;
-                if (status == 1)
-                {
-                    nargs = push_operation_success(L, *state);
-                }
-                else
-                {
-                    push_operation_error(L, *state, true);
-                    nargs = 2;
-                }
-                pcall_callback(L, nargs, 0, "await");
+                pcall_callback(L, 2, 0, "task");
                 lua_settop(L, top);
                 return 0;
             }
@@ -386,6 +443,11 @@ namespace halite
             }
             RuntimeCallbackGuard guard;
             runtime->pump(L, runtime->pump_max_events);
+            if (is_valid_ref(runtime->on_error_ref))
+            {
+                std::vector<CallbackError> batch = runtime->take_errors();
+                dispatch_errors(L, *runtime, batch, true);
+            }
         }
 
         void wait_for_await_work(
@@ -452,53 +514,51 @@ namespace halite
             std::shared_ptr<Runtime> runtime = state->runtime.lock();
             for (;;)
             {
-                if (state->closed.load() || state->cancelled.load())
-                {
-                    lua_pushnil(L);
-                    push_error_table(L, "closed", "operation is closed", state->module.c_str());
-                    return 2;
-                }
                 const int status = state->status.load(std::memory_order_acquire);
-                if (status == 1)
+                const bool closed = state->closed.load(std::memory_order_acquire);
+                if ((status == 1 || status == 2) && (closed || state->dispatched.load(std::memory_order_acquire)))
                 {
-                    return push_operation_success(L, *state);
-                }
-                if (status == 2)
-                {
+                    if (status == 1)
+                    {
+                        return push_operation_success(L, *state);
+                    }
                     push_operation_error(L, *state, true);
                     return 2;
                 }
-                if (has_timeout && std::chrono::steady_clock::now() >= deadline)
-                {
-                    lua_pushnil(L);
-                    push_error_table(L, "timeout", "await timeout", "util");
-                    return 2;
-                }
-                if (runtime && !runtime->closed.load())
-                {
-                    RuntimeCallbackGuard guard;
-                    runtime->pump(L, runtime->pump_max_events);
-                }
-                if (state->closed.load() || state->cancelled.load())
+                if (status == 0 && (closed || state->cancelled.load(std::memory_order_acquire)))
                 {
                     lua_pushnil(L);
                     push_error_table(L, "closed", "operation is closed", state->module.c_str());
                     return 2;
                 }
-                const int after = state->status.load(std::memory_order_acquire);
-                if (after == 1)
+                if (has_timeout && std::chrono::steady_clock::now() >= deadline)
                 {
-                    return push_operation_success(L, *state);
+                    lua_pushnil(L);
+                    push_error_table(L, "timeout", "await timeout", nullptr);
+                    return 2;
                 }
-                if (after == 2)
+                pump_runtime_once(L);
+                const int after = state->status.load(std::memory_order_acquire);
+                const bool closed_after = state->closed.load(std::memory_order_acquire);
+                if ((after == 1 || after == 2) && (closed_after || state->dispatched.load(std::memory_order_acquire)))
                 {
+                    if (after == 1)
+                    {
+                        return push_operation_success(L, *state);
+                    }
                     push_operation_error(L, *state, true);
+                    return 2;
+                }
+                if (after == 0 && (closed_after || state->cancelled.load(std::memory_order_acquire)))
+                {
+                    lua_pushnil(L);
+                    push_error_table(L, "closed", "operation is closed", state->module.c_str());
                     return 2;
                 }
                 if (has_timeout && std::chrono::steady_clock::now() >= deadline)
                 {
                     lua_pushnil(L);
-                    push_error_table(L, "timeout", "await timeout", "util");
+                    push_error_table(L, "timeout", "await timeout", nullptr);
                     return 2;
                 }
                 wait_for_await_work(L, runtime, has_timeout, deadline);
@@ -544,61 +604,22 @@ namespace halite
             lua_setfield(L, -2, "message");
         }
 
-        int push_and_dispatch_errors(lua_State* L, Runtime& runtime)
+        std::size_t read_max_events(lua_State* L, int index, std::size_t fallback)
         {
-            std::vector<CallbackError> batch;
+            if (index > 0 && lua_gettop(L) >= index && lua_type(L, index) == LUA_TTABLE)
             {
-                std::lock_guard<std::mutex> lock(runtime.state_mutex);
-                batch.swap(runtime.errors);
-                runtime.errors_bytes = 0;
-            }
-            lua_createtable(L, static_cast<int>(batch.size()), 0);
-            const int array_index = lua_gettop(L);
-            for (std::size_t i = 0; i < batch.size(); ++i)
-            {
-                push_callback_error_table(L, batch[i]);
-                lua_rawseti(L, array_index, static_cast<int>(i + 1));
-                const int handler_ref = runtime.on_error_ref;
-                if (is_valid_ref(handler_ref))
+                lua_getfield(L, index, "max_events");
+                if (lua_type(L, -1) == LUA_TNUMBER)
                 {
-                    const int top = lua_gettop(L);
-                    lua_rawgeti(L, LUA_REGISTRYINDEX, handler_ref);
-                    if (lua_isfunction(L, -1))
+                    long long value = 0;
+                    if (lua_util::lua_to_int64(L, -1, value) && value > 0)
                     {
-                        push_callback_error_table(L, batch[i]);
-                        pcall_callback(L, 1, 0, "on_error");
+                        fallback = static_cast<std::size_t>(value);
                     }
-                    lua_settop(L, top);
                 }
+                lua_pop(L, 1);
             }
-            return 1;
-        }
-
-        bool parse_pump_options(lua_State* L, int index, std::size_t default_max_events, std::size_t& max_events, std::string& error)
-        {
-            max_events = default_max_events;
-            if (lua_isnoneornil(L, index))
-            {
-                return true;
-            }
-            if (lua_type(L, index) != LUA_TTABLE)
-            {
-                error = "options must be a table";
-                return false;
-            }
-            long long value = 0;
-            bool present = false;
-            if (!lua_util::option_integer(
-                    L, index, "max_events", static_cast<long long>(default_max_events), 1, static_cast<long long>(k_limit_max_events), value, present,
-                    error))
-            {
-                return false;
-            }
-            if (present)
-            {
-                max_events = static_cast<std::size_t>(value);
-            }
-            return true;
+            return fallback;
         }
 
         std::size_t auto_io_workers()
@@ -683,12 +704,13 @@ namespace halite
         std::string text = truncate_message(message);
         if (auto runtime = get_runtime(L))
         {
-            if (runtime->push_error(CallbackError{ std::string(label), text }))
+            if (!runtime->push_error(CallbackError{ std::string(label), text }))
             {
-                std::fprintf(stderr, "halite: %s: %s\n", label, text.c_str());
-                std::fflush(stderr);
+                return;
             }
         }
+        std::fprintf(stderr, "halite: %s: %s\n", label, text.c_str());
+        std::fflush(stderr);
     }
 
     bool pcall_callback(lua_State* L, int nargs, int nresults, const char* source)
@@ -705,7 +727,6 @@ namespace halite
 
     void operation_succeed(OperationState& state)
     {
-        state.completed.store(true, std::memory_order_release);
         state.status.store(1, std::memory_order_release);
     }
 
@@ -713,7 +734,6 @@ namespace halite
     {
         state.error_code = code;
         state.error_message = message;
-        state.completed.store(true, std::memory_order_release);
         state.status.store(2, std::memory_order_release);
     }
 
@@ -754,16 +774,16 @@ namespace halite
             out_ref = luaL_ref(L, LUA_REGISTRYINDEX);
             return true;
         };
-        if (!read_callback("on_complete", options.on_complete_ref) || !read_callback("on_error", options.on_error_ref))
+        if (!read_callback("on_response", options.on_response_ref) || !read_callback("on_error", options.on_error_ref))
         {
             release_op_options(L, options);
             return false;
         }
-        if (!options.async && (is_valid_ref(options.on_complete_ref) || is_valid_ref(options.on_error_ref)))
+        if (!options.async && (is_valid_ref(options.on_response_ref) || is_valid_ref(options.on_error_ref)))
         {
             release_op_options(L, options);
             error_code = "invalid_argument";
-            error_message = "on_complete and on_error require async = true";
+            error_message = "on_response and on_error require async = true";
             return false;
         }
         return true;
@@ -771,7 +791,7 @@ namespace halite
 
     void release_op_options(lua_State* L, OpOptions& options)
     {
-        unref_ref(L, options.on_complete_ref);
+        unref_ref(L, options.on_response_ref);
         unref_ref(L, options.on_error_ref);
     }
 
@@ -791,8 +811,8 @@ namespace halite
     {
         if (!state)
         {
-            error_code = "closed";
-            error_message = "runtime is closed";
+            error_code = "no runtime";
+            error_message = "no runtime";
             return false;
         }
         std::shared_ptr<Runtime> runtime = state->runtime.lock();
@@ -800,10 +820,10 @@ namespace halite
         {
             state->closed.store(true, std::memory_order_release);
             unref_ref(L, state->await_ref);
-            unref_ref(L, state->on_complete_ref);
+            unref_ref(L, state->on_response_ref);
             unref_ref(L, state->on_error_ref);
-            error_code = "closed";
-            error_message = "runtime is closed";
+            error_code = "no runtime";
+            error_message = "no runtime";
             return false;
         }
         if (!runtime->enqueue_operation(state, std::move(job), error_code, error_message))
@@ -931,7 +951,6 @@ namespace halite
         {
             operation_fail(*state, "internal", "storage job produced no result");
         }
-        state->completed.store(true, std::memory_order_release);
         post_completion(state);
     }
 
@@ -942,9 +961,9 @@ namespace halite
         state->runtime = shared_from_this();
         state->module = module != nullptr ? module : "halite";
         state->push_success = std::move(push_success);
-        state->on_complete_ref = options.on_complete_ref;
+        state->on_response_ref = options.on_response_ref;
         state->on_error_ref = options.on_error_ref;
-        options.on_complete_ref = LUA_NOREF;
+        options.on_response_ref = LUA_NOREF;
         options.on_error_ref = LUA_NOREF;
         std::lock_guard<std::mutex> lock(state_mutex);
         operations[state->id] = state;
@@ -956,8 +975,8 @@ namespace halite
         std::lock_guard<std::mutex> lock(state_mutex);
         if (closed.load())
         {
-            error_code = "closed";
-            error_message = "runtime is closed";
+            error_code = "no runtime";
+            error_message = "no runtime";
             return false;
         }
         if (!state || state->closed.load() || state->cancelled.load())
@@ -1001,34 +1020,10 @@ namespace halite
         state_cv.notify_all();
     }
 
-    void Runtime::retire_operation(const std::shared_ptr<OperationState>& state)
-    {
-        if (!state)
-        {
-            return;
-        }
-        if (state->retired.exchange(true))
-        {
-            return;
-        }
-        std::lock_guard<std::mutex> lock(state_mutex);
-        if (closed.load())
-        {
-            state->closed.store(true, std::memory_order_release);
-            if (state->status.load(std::memory_order_acquire) == 0)
-            {
-                state->cancelled.store(true, std::memory_order_release);
-            }
-            return;
-        }
-        retired.push_back(state);
-        state_cv.notify_all();
-    }
-
     void Runtime::release_operation_refs(lua_State* L, OperationState& state)
     {
         unref_ref(L, state.await_ref);
-        unref_ref(L, state.on_complete_ref);
+        unref_ref(L, state.on_response_ref);
         unref_ref(L, state.on_error_ref);
     }
 
@@ -1038,44 +1033,12 @@ namespace halite
         operations.erase(id);
     }
 
-    void Runtime::drain_retired(lua_State* L)
-    {
-        std::vector<std::shared_ptr<OperationState>> batch;
-        {
-            std::lock_guard<std::mutex> lock(state_mutex);
-            batch.swap(retired);
-        }
-        for (const std::shared_ptr<OperationState>& state : batch)
-        {
-            if (!state)
-            {
-                continue;
-            }
-            const bool closed = state->closed.load(std::memory_order_acquire);
-            const bool pending = state->status.load(std::memory_order_acquire) == 0;
-            const bool has_continuation = is_valid_ref(state->await_ref) || is_valid_ref(state->on_complete_ref) || is_valid_ref(state->on_error_ref);
-            if (closed || (pending && !has_continuation))
-            {
-                if (pending)
-                {
-                    state->cancelled.store(true, std::memory_order_release);
-                }
-                state->closed.store(true, std::memory_order_release);
-                release_operation_refs(L, *state);
-                remove_operation(state->id);
-            }
-        }
-    }
-
     void Runtime::dispatch_operation(lua_State* L, OperationState& state)
     {
         if (state.closed.load(std::memory_order_acquire) || state.cancelled.load(std::memory_order_acquire))
         {
             release_operation_refs(L, state);
-            if (state.retired.load(std::memory_order_acquire))
-            {
-                remove_operation(state.id);
-            }
+            remove_operation(state.id);
             return;
         }
         const int status = state.status.load(std::memory_order_acquire);
@@ -1083,6 +1046,7 @@ namespace halite
         {
             return;
         }
+        state.dispatched.store(true, std::memory_order_release);
         const int await_ref = state.await_ref;
         state.await_ref = LUA_NOREF;
         if (is_valid_ref(await_ref))
@@ -1093,18 +1057,18 @@ namespace halite
                 luaL_unref(L, LUA_REGISTRYINDEX, await_ref);
             }
         }
-        const int complete_ref = state.on_complete_ref;
-        state.on_complete_ref = LUA_NOREF;
+        const int response_ref = state.on_response_ref;
+        state.on_response_ref = LUA_NOREF;
         const int error_ref = state.on_error_ref;
         state.on_error_ref = LUA_NOREF;
         if (status == 1)
         {
-            if (is_valid_ref(complete_ref))
+            if (is_valid_ref(response_ref))
             {
-                invoke_result_callback(L, state, complete_ref, 1);
+                invoke_result_callback(L, state, response_ref, 1, false, true);
                 if (L != nullptr)
                 {
-                    luaL_unref(L, LUA_REGISTRYINDEX, complete_ref);
+                    luaL_unref(L, LUA_REGISTRYINDEX, response_ref);
                 }
             }
             if (is_valid_ref(error_ref) && L != nullptr)
@@ -1116,21 +1080,28 @@ namespace halite
         {
             if (is_valid_ref(error_ref))
             {
-                invoke_result_callback(L, state, error_ref, 2);
+                invoke_result_callback(L, state, error_ref, 2, false, false);
                 if (L != nullptr)
                 {
                     luaL_unref(L, LUA_REGISTRYINDEX, error_ref);
                 }
             }
-            if (is_valid_ref(complete_ref) && L != nullptr)
+            else if (is_valid_ref(response_ref))
             {
-                luaL_unref(L, LUA_REGISTRYINDEX, complete_ref);
+                invoke_result_callback(L, state, response_ref, 2, true, true);
+                if (L != nullptr)
+                {
+                    luaL_unref(L, LUA_REGISTRYINDEX, response_ref);
+                }
+            }
+            if (is_valid_ref(response_ref) && is_valid_ref(error_ref) && L != nullptr)
+            {
+                luaL_unref(L, LUA_REGISTRYINDEX, response_ref);
             }
         }
-        if (state.retired.load(std::memory_order_acquire))
-        {
-            remove_operation(state.id);
-        }
+        state.closed.store(true, std::memory_order_release);
+        release_operation_refs(L, state);
+        remove_operation(state.id);
     }
 
     std::size_t Runtime::pump(lua_State* L, std::size_t max_events)
@@ -1139,7 +1110,6 @@ namespace halite
         {
             return 0;
         }
-        drain_retired(L);
 
         std::size_t inline_ran = 0;
         for (; inline_ran < max_events; ++inline_ran)
@@ -1183,7 +1153,6 @@ namespace halite
             dispatch_operation(L, *state);
             ++drained;
         }
-        drain_retired(L);
         return drained;
     }
 
@@ -1231,8 +1200,8 @@ namespace halite
             std::unique_lock<std::mutex> lock(state_mutex);
             if (closed.load())
             {
-                error_code = "closed";
-                error_message = "runtime is closed";
+                error_code = "no runtime";
+                error_message = "no runtime";
                 return false;
             }
             if (new_io_workers != io_workers)
@@ -1240,7 +1209,7 @@ namespace halite
                 if (!jobs.empty() || !inline_jobs.empty() || active_jobs > 0)
                 {
                     error_code = "busy";
-                    error_message = "cannot change io_threads while operations are pending";
+                    error_message = "io_threads cannot be changed while operations are pending";
                     return false;
                 }
                 ++worker_generation;
@@ -1377,7 +1346,6 @@ namespace halite
             jobs.clear();
             inline_jobs.clear();
             completions.clear();
-            retired.clear();
             errors.clear();
             errors_bytes = 0;
             error_handler = on_error_ref;
@@ -1471,8 +1439,8 @@ namespace halite
             lua_createtable(L, 0, 8);
             lua_pushcclosure(L, &operation_await, 0);
             lua_setfield(L, -2, "await");
-            lua_pushcclosure(L, &operation_on_complete, 0);
-            lua_setfield(L, -2, "on_complete");
+            lua_pushcclosure(L, &operation_on_response, 0);
+            lua_setfield(L, -2, "on_response");
             lua_pushcclosure(L, &operation_on_error, 0);
             lua_setfield(L, -2, "on_error");
             lua_pushcclosure(L, &operation_cancel, 0);
@@ -1494,23 +1462,24 @@ namespace halite
         if (state == nullptr)
         {
             lua_pushnil(L);
-            push_error_table(L, "invalid_argument", "invalid operation handle", "halite");
-            return 2;
-        }
-        if (state->closed.load(std::memory_order_acquire) || state->cancelled.load(std::memory_order_acquire))
-        {
-            lua_pushnil(L);
-            push_error_table(L, "closed", "operation is closed", state->module.c_str());
+            lua_pushstring(L, "invalid_argument");
             return 2;
         }
         const int status = state->status.load(std::memory_order_acquire);
-        if (status == 1)
+        const bool closed = state->closed.load(std::memory_order_acquire);
+        if ((status == 1 || status == 2) && closed)
         {
-            return push_operation_success(L, *state);
-        }
-        if (status == 2)
-        {
+            if (status == 1)
+            {
+                return push_operation_success(L, *state);
+            }
             push_operation_error(L, *state, true);
+            return 2;
+        }
+        if (status == 0 && (closed || state->cancelled.load(std::memory_order_acquire)))
+        {
+            lua_pushnil(L);
+            push_error_table(L, "closed", "operation is closed", state->module.c_str());
             return 2;
         }
         lua_pushvalue(L, 1);
@@ -1518,40 +1487,32 @@ namespace halite
         return lua_yield(L, 1);
     }
 
-    int operation_on_complete(lua_State* L)
+    int operation_on_response(lua_State* L)
     {
         OperationState* state = check_operation_state(L, 1);
         if (state == nullptr)
         {
             lua_pushnil(L);
-            push_error_table(L, "invalid_argument", "invalid operation handle", "halite");
+            lua_pushstring(L, "invalid_argument");
             return 2;
         }
         if (state->closed.load(std::memory_order_acquire))
         {
             lua_pushnil(L);
-            push_error_table(L, "closed", "operation is closed", state->module.c_str());
+            lua_pushstring(L, "closed");
             return 2;
         }
         const int type = lua_type(L, 2);
-        if (type != LUA_TFUNCTION && !lua_isnoneornil(L, 2) && !(type == LUA_TBOOLEAN && lua_toboolean(L, 2) == 0))
+        const bool clear = type == LUA_TNIL || (type == LUA_TBOOLEAN && lua_toboolean(L, 2) == 0);
+        if (!clear)
         {
-            lua_pushnil(L);
-            push_error_table(L, "invalid_argument", "callback must be a function, nil, or false", "halite");
-            return 2;
+            luaL_checktype(L, 2, LUA_TFUNCTION);
         }
-        unref_ref(L, state->on_complete_ref);
+        unref_ref(L, state->on_response_ref);
         if (type == LUA_TFUNCTION)
         {
             lua_pushvalue(L, 2);
-            state->on_complete_ref = luaL_ref(L, LUA_REGISTRYINDEX);
-            if (state->completed.load(std::memory_order_acquire))
-            {
-                if (std::shared_ptr<Runtime> runtime = state->runtime.lock())
-                {
-                    runtime->post_completion(state->shared_from_this());
-                }
-            }
+            state->on_response_ref = luaL_ref(L, LUA_REGISTRYINDEX);
         }
         lua_pushvalue(L, 1);
         return 1;
@@ -1563,34 +1524,26 @@ namespace halite
         if (state == nullptr)
         {
             lua_pushnil(L);
-            push_error_table(L, "invalid_argument", "invalid operation handle", "halite");
+            lua_pushstring(L, "invalid_argument");
             return 2;
         }
         if (state->closed.load(std::memory_order_acquire))
         {
             lua_pushnil(L);
-            push_error_table(L, "closed", "operation is closed", state->module.c_str());
+            lua_pushstring(L, "closed");
             return 2;
         }
         const int type = lua_type(L, 2);
-        if (type != LUA_TFUNCTION && !lua_isnoneornil(L, 2) && !(type == LUA_TBOOLEAN && lua_toboolean(L, 2) == 0))
+        const bool clear = type == LUA_TNIL || (type == LUA_TBOOLEAN && lua_toboolean(L, 2) == 0);
+        if (!clear)
         {
-            lua_pushnil(L);
-            push_error_table(L, "invalid_argument", "callback must be a function, nil, or false", "halite");
-            return 2;
+            luaL_checktype(L, 2, LUA_TFUNCTION);
         }
         unref_ref(L, state->on_error_ref);
         if (type == LUA_TFUNCTION)
         {
             lua_pushvalue(L, 2);
             state->on_error_ref = luaL_ref(L, LUA_REGISTRYINDEX);
-            if (state->completed.load(std::memory_order_acquire))
-            {
-                if (std::shared_ptr<Runtime> runtime = state->runtime.lock())
-                {
-                    runtime->post_completion(state->shared_from_this());
-                }
-            }
         }
         lua_pushvalue(L, 1);
         return 1;
@@ -1602,7 +1555,7 @@ namespace halite
         if (state == nullptr)
         {
             lua_pushnil(L);
-            push_error_table(L, "invalid_argument", "invalid operation handle", "halite");
+            lua_pushstring(L, "invalid_argument");
             return 2;
         }
         if (state->closed.load(std::memory_order_acquire) || state->status.load(std::memory_order_acquire) != 0)
@@ -1620,7 +1573,7 @@ namespace halite
         else
         {
             unref_ref(L, state->await_ref);
-            unref_ref(L, state->on_complete_ref);
+            unref_ref(L, state->on_response_ref);
             unref_ref(L, state->on_error_ref);
         }
         lua_pushboolean(L, 1);
@@ -1633,7 +1586,7 @@ namespace halite
         if (state == nullptr)
         {
             lua_pushnil(L);
-            push_error_table(L, "invalid_argument", "invalid operation handle", "halite");
+            lua_pushstring(L, "invalid_argument");
             return 2;
         }
         if (state->closed.load(std::memory_order_acquire))
@@ -1653,7 +1606,7 @@ namespace halite
         }
         else
         {
-            state->on_complete_ref = LUA_NOREF;
+            state->on_response_ref = LUA_NOREF;
             state->on_error_ref = LUA_NOREF;
             state->await_ref = LUA_NOREF;
         }
@@ -1667,7 +1620,7 @@ namespace halite
         if (state == nullptr)
         {
             lua_pushnil(L);
-            push_error_table(L, "invalid_argument", "invalid operation handle", "halite");
+            lua_pushstring(L, "invalid_argument");
             return 2;
         }
         lua_util::push_lua_unsigned(L, state->id);
@@ -1680,13 +1633,8 @@ namespace halite
         if (state == nullptr)
         {
             lua_pushnil(L);
-            push_error_table(L, "invalid_argument", "invalid operation handle", "halite");
+            lua_pushstring(L, "invalid_argument");
             return 2;
-        }
-        if (state->closed.load(std::memory_order_acquire))
-        {
-            lua_pushstring(L, "closed");
-            return 1;
         }
         const int status = state->status.load(std::memory_order_acquire);
         if (status == 1)
@@ -1696,6 +1644,10 @@ namespace halite
         else if (status == 2)
         {
             lua_pushstring(L, "error");
+        }
+        else if (state->closed.load(std::memory_order_acquire) || state->cancelled.load(std::memory_order_acquire))
+        {
+            lua_pushstring(L, "closed");
         }
         else
         {
@@ -1719,14 +1671,7 @@ namespace halite
             lua_pushstring(L, "no runtime");
             return 2;
         }
-        std::size_t max_events = runtime->pump_max_events;
-        std::string error;
-        if (!parse_pump_options(L, 1, runtime->pump_max_events, max_events, error))
-        {
-            lua_pushnil(L);
-            lua_pushstring(L, "invalid_argument");
-            return 2;
-        }
+        const std::size_t max_events = read_max_events(L, 1, runtime->pump_max_events);
         std::size_t drained = 0;
         {
             RuntimeCallbackGuard guard;
@@ -1747,10 +1692,17 @@ namespace halite
         std::shared_ptr<Runtime> runtime = get_runtime(L);
         if (!runtime)
         {
-            lua_newtable(L);
-            return 1;
+            lua_pushnil(L);
+            lua_pushstring(L, "no runtime");
+            return 2;
         }
-        push_and_dispatch_errors(L, *runtime);
+        std::vector<CallbackError> batch;
+        {
+            RuntimeCallbackGuard guard;
+            batch = runtime->take_errors();
+            dispatch_errors(L, *runtime, batch, false);
+        }
+        push_errors_table(L, batch);
         return 1;
     }
 
@@ -1769,21 +1721,17 @@ namespace halite
             lua_pushstring(L, "no runtime");
             return 2;
         }
-        std::size_t max_events = runtime->pump_max_events;
-        std::string error;
-        if (!parse_pump_options(L, 1, runtime->pump_max_events, max_events, error))
-        {
-            lua_pushnil(L);
-            lua_pushstring(L, "invalid_argument");
-            return 2;
-        }
+        const std::size_t max_events = read_max_events(L, 1, runtime->pump_max_events);
         std::size_t drained = 0;
+        std::vector<CallbackError> batch;
         {
             RuntimeCallbackGuard guard;
             drained = runtime->pump(L, max_events);
+            batch = runtime->take_errors();
+            dispatch_errors(L, *runtime, batch, false);
         }
         push_stats_table(L, runtime->stats(), true, drained);
-        push_and_dispatch_errors(L, *runtime);
+        push_errors_table(L, batch);
         return 2;
     }
 
@@ -1802,17 +1750,17 @@ namespace halite
             lua_pushstring(L, "no runtime");
             return 2;
         }
-        if (!lua_istable(L, 1))
-        {
+        auto fail = [L](const std::string& message) -> int {
             lua_pushnil(L);
             lua_pushstring(L, "invalid_argument");
-            lua_pushstring(L, "options must be a table");
+            lua_pushstring(L, message.c_str());
             return 3;
+        };
+        if (!lua_istable(L, 1))
+        {
+            return fail("configure expects a table");
         }
         const RuntimeStats current = runtime->stats();
-        std::string error;
-        long long value = 0;
-        bool present = false;
         std::size_t capacity = current.capacity;
         std::size_t max_events = current.max_events;
         std::size_t max_errors = k_default_max_errors;
@@ -1822,54 +1770,55 @@ namespace halite
             max_errors = runtime->max_callback_errors;
             max_error_bytes = runtime->max_callback_error_bytes;
         }
-        if (!lua_util::option_integer(
-                L, 1, "capacity", static_cast<long long>(capacity), 1, static_cast<long long>(k_limit_capacity), value, present, error))
+        auto read_size = [&](const char* field, std::size_t& target, std::size_t limit) -> std::string {
+            lua_getfield(L, 1, field);
+            if (lua_isnil(L, -1))
+            {
+                lua_pop(L, 1);
+                return {};
+            }
+            if (lua_type(L, -1) != LUA_TNUMBER)
+            {
+                lua_pop(L, 1);
+                return std::string(field) + " must be a positive integer";
+            }
+            long long parsed = 0;
+            const bool is_integer = lua_util::lua_to_int64(L, -1, parsed);
+            lua_pop(L, 1);
+            if (!is_integer || parsed < 1)
+            {
+                if (std::string(field) == "capacity")
+                {
+                    return "capacity is out of range";
+                }
+                return std::string(field) + " must be a positive integer";
+            }
+            if (static_cast<std::size_t>(parsed) > limit)
+            {
+                return std::string(field) + " is out of range";
+            }
+            target = static_cast<std::size_t>(parsed);
+            return {};
+        };
+        std::string error = read_size("capacity", capacity, k_limit_capacity);
+        if (!error.empty())
         {
-            lua_pushnil(L);
-            lua_pushstring(L, "invalid_argument");
-            lua_pushstring(L, error.c_str());
-            return 3;
+            return fail(error);
         }
-        if (present)
+        error = read_size("max_events", max_events, k_limit_max_events);
+        if (!error.empty())
         {
-            capacity = static_cast<std::size_t>(value);
+            return fail(error);
         }
-        if (!lua_util::option_integer(
-                L, 1, "max_events", static_cast<long long>(max_events), 1, static_cast<long long>(k_limit_max_events), value, present, error))
+        error = read_size("max_errors", max_errors, k_limit_max_errors);
+        if (!error.empty())
         {
-            lua_pushnil(L);
-            lua_pushstring(L, "invalid_argument");
-            lua_pushstring(L, error.c_str());
-            return 3;
+            return fail(error);
         }
-        if (present)
+        error = read_size("max_error_bytes", max_error_bytes, k_limit_max_error_bytes);
+        if (!error.empty())
         {
-            max_events = static_cast<std::size_t>(value);
-        }
-        if (!lua_util::option_integer(
-                L, 1, "max_errors", static_cast<long long>(max_errors), 1, static_cast<long long>(k_limit_max_errors), value, present, error))
-        {
-            lua_pushnil(L);
-            lua_pushstring(L, "invalid_argument");
-            lua_pushstring(L, error.c_str());
-            return 3;
-        }
-        if (present)
-        {
-            max_errors = static_cast<std::size_t>(value);
-        }
-        if (!lua_util::option_integer(
-                L, 1, "max_error_bytes", static_cast<long long>(max_error_bytes), 1, static_cast<long long>(k_limit_max_error_bytes), value, present,
-                error))
-        {
-            lua_pushnil(L);
-            lua_pushstring(L, "invalid_argument");
-            lua_pushstring(L, error.c_str());
-            return 3;
-        }
-        if (present)
-        {
-            max_error_bytes = static_cast<std::size_t>(value);
+            return fail(error);
         }
 
         std::size_t io_workers = current.io_workers;
@@ -1887,34 +1836,29 @@ namespace halite
             lua_pop(L, 1);
             if (mode != "auto")
             {
-                lua_pushnil(L);
-                lua_pushstring(L, "invalid_argument");
-                lua_pushstring(L, "io_threads must be \"auto\" or an integer from 0 to 64");
-                return 3;
+                return fail("io_threads must be 'auto' or a non-negative integer");
             }
             io_workers = auto_io_workers();
         }
         else if (io_type == LUA_TNUMBER)
         {
             long long parsed = 0;
-            if (!lua_util::lua_to_int64(L, -1, parsed) || parsed < 0 || parsed > 64)
-            {
-                lua_pop(L, 1);
-                lua_pushnil(L);
-                lua_pushstring(L, "invalid_argument");
-                lua_pushstring(L, "io_threads must be \"auto\" or an integer from 0 to 64");
-                return 3;
-            }
+            const bool is_integer = lua_util::lua_to_int64(L, -1, parsed);
             lua_pop(L, 1);
+            if (!is_integer || parsed < 0)
+            {
+                return fail("io_threads must be 'auto' or a non-negative integer");
+            }
+            if (parsed > 64)
+            {
+                return fail("io_threads must be between 0 and 64");
+            }
             io_workers = static_cast<std::size_t>(parsed);
         }
         else
         {
             lua_pop(L, 1);
-            lua_pushnil(L);
-            lua_pushstring(L, "invalid_argument");
-            lua_pushstring(L, "io_threads must be \"auto\" or an integer from 0 to 64");
-            return 3;
+            return fail("io_threads must be 'auto' or a non-negative integer");
         }
 
         std::string configure_code;
@@ -1935,12 +1879,9 @@ namespace halite
         std::shared_ptr<Runtime> runtime = get_runtime(L);
         if (!runtime)
         {
-            RuntimeStats empty;
-            empty.capacity = 0;
-            empty.max_events = 0;
-            empty.io_workers = 0;
-            push_stats_table(L, empty, false, 0);
-            return 1;
+            lua_pushnil(L);
+            lua_pushstring(L, "no runtime");
+            return 2;
         }
         push_stats_table(L, runtime->stats(), false, 0);
         return 1;
@@ -1954,6 +1895,13 @@ namespace halite
             lua_pushstring(L, "reentrant");
             return 2;
         }
+        std::shared_ptr<Runtime> runtime = get_runtime(L);
+        if (!runtime)
+        {
+            lua_pushnil(L);
+            lua_pushstring(L, "no runtime");
+            return 2;
+        }
         bool has_timeout = false;
         double timeout = 0.0;
         if (!parse_timeout(L, 1, false, has_timeout, timeout))
@@ -1961,12 +1909,6 @@ namespace halite
             lua_pushnil(L);
             lua_pushstring(L, "invalid_argument");
             return 2;
-        }
-        std::shared_ptr<Runtime> runtime = get_runtime(L);
-        if (!runtime)
-        {
-            lua_pushboolean(L, 0);
-            return 1;
         }
         const auto deadline = deadline_from_timeout(has_timeout, timeout);
         const bool woke = runtime->wait_for_work(has_timeout, deadline, true);
@@ -1987,7 +1929,7 @@ namespace halite
         if (type == LUA_TNIL || (type == LUA_TBOOLEAN && lua_toboolean(L, 1) == 0))
         {
             unref_ref(L, runtime->on_error_ref);
-            lua_pushboolean(L, 0);
+            lua_pushboolean(L, 1);
             return 1;
         }
         if (type != LUA_TFUNCTION)
@@ -2012,28 +1954,12 @@ namespace halite
 
     int util_sleep(lua_State* L)
     {
-        double seconds = 0.0;
-        if (!lua_isnoneornil(L, 1))
+        double seconds = static_cast<double>(luaL_checknumber(L, 1));
+        if (seconds < 0.0)
         {
-            if (lua_type(L, 1) != LUA_TNUMBER)
-            {
-                lua_pushnil(L);
-                lua_pushstring(L, "invalid_argument");
-                return 2;
-            }
-            seconds = static_cast<double>(lua_tonumber(L, 1));
-            if (!std::isfinite(seconds))
-            {
-                lua_pushnil(L);
-                lua_pushstring(L, "invalid_argument");
-                return 2;
-            }
-            if (seconds < 0.0)
-            {
-                seconds = 0.0;
-            }
+            seconds = 0.0;
         }
-        std::this_thread::sleep_for(std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(seconds)));
+        std::this_thread::sleep_for(std::chrono::duration<double>(seconds));
         return 0;
     }
 
@@ -2044,7 +1970,7 @@ namespace halite
         if (BCryptGenRandom(nullptr, bytes, static_cast<ULONG>(sizeof(bytes)), BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0)
         {
             lua_pushnil(L);
-            lua_pushstring(L, "internal");
+            push_error_table(L, "internal", "random source unavailable", "util");
             return 2;
         }
 #else
@@ -2052,14 +1978,14 @@ namespace halite
         if (!source)
         {
             lua_pushnil(L);
-            lua_pushstring(L, "internal");
+            push_error_table(L, "internal", "random source unavailable", "util");
             return 2;
         }
         source.read(reinterpret_cast<char*>(bytes), static_cast<std::streamsize>(sizeof(bytes)));
         if (source.gcount() != static_cast<std::streamsize>(sizeof(bytes)))
         {
             lua_pushnil(L);
-            lua_pushstring(L, "internal");
+            push_error_table(L, "internal", "random source unavailable", "util");
             return 2;
         }
 #endif
@@ -2108,12 +2034,6 @@ namespace halite
             return 2;
         }
         std::shared_ptr<Runtime> runtime = get_runtime(L);
-        if (!runtime)
-        {
-            lua_pushnil(L);
-            lua_pushstring(L, "no runtime");
-            return 2;
-        }
         const auto deadline = deadline_from_timeout(has_timeout, timeout);
 
         lua_State* co = lua_newthread(L);

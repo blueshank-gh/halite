@@ -49,6 +49,13 @@ namespace halite
             {
                 return false;
             }
+#if defined(DYN_SOL_USE_LUA53) || defined(DYN_SOL_USE_LUA54) || defined(DYN_SOL_USE_LUA55)
+            if (lua_isinteger(L, index))
+            {
+                out = static_cast<long long>(lua_tointeger(L, index));
+                return true;
+            }
+#endif
             return number_to_int64(lua_tonumber(L, index), out);
         }
 

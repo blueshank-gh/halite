@@ -3,7 +3,7 @@ schema = 1
 [recipe]
 name = "halite"
 kind = "extension"
-version = "0.1.0-pre"
+version = "0.1.1-pre"
 description = "Halite storage runtime for Lua (filesystem streams and mapping, pipes, hash, compression, archives, key-value store, SQLite, codecs, and optional libsodium)"
 license = "Apache-2.0"
 module = "halite"

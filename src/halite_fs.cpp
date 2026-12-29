@@ -71,7 +71,14 @@ namespace halite
             bool read_only = false;
         };
 
-        int fs_fail(lua_State* L, const std::string& code, const std::string& message)
+        int fs_fail(lua_State* L, const std::string& code, const std::string&)
+        {
+            lua_pushnil(L);
+            lua_pushlstring(L, code.data(), code.size());
+            return 2;
+        }
+
+        int fs_error(lua_State* L, const std::string& code, const std::string& message)
         {
             lua_pushnil(L);
             push_error_table(L, code.c_str(), message, "fs");
@@ -80,7 +87,16 @@ namespace halite
 
         int fs_fail_error(lua_State* L, const Error& error)
         {
-            return fs_fail(L, error.code, error.message);
+            return fs_error(L, error.code, error.message);
+        }
+
+        int fs_fail_sync(lua_State* L, const Error& error)
+        {
+            if (error.code == "invalid_argument" || error.code == "closed" || error.code == "queue_full")
+            {
+                return fs_fail(L, error.code, error.message);
+            }
+            return fs_fail_error(L, error);
         }
 
         bool get_string_arg(lua_State* L, int index, std::string& out)
@@ -1022,7 +1038,7 @@ namespace halite
             std::shared_ptr<OperationState> state = make_operation(L, "fs", options, std::move(push));
             if (!state)
             {
-                return fs_fail(L, "closed", "runtime is closed");
+                return fs_fail(L, "no runtime", "no runtime");
             }
             std::string code;
             std::string message;
@@ -1075,7 +1091,7 @@ namespace halite
             Error error;
             if (!read_file_impl(path, limit, *result, error))
             {
-                return fs_fail_error(L, error);
+                return fs_fail_sync(L, error);
             }
             return push(L);
         }
@@ -1143,7 +1159,7 @@ namespace halite
             Error error;
             if (!write_file_impl(path, *data, write_options, nullptr, error))
             {
-                return fs_fail_error(L, error);
+                return fs_fail_sync(L, error);
             }
             *ok = true;
             return push(L);
@@ -1220,7 +1236,7 @@ namespace halite
             const bool exists = check(path, error);
             if (!error.ok())
             {
-                return fs_fail_error(L, error);
+                return fs_fail_sync(L, error);
             }
             *result = exists;
             return push(L);
@@ -1267,7 +1283,7 @@ namespace halite
             fs::path native;
             if (!file_detail::utf8_to_path(path, native, error) || !platform_stat(native, follow_symlinks, *result, error))
             {
-                return fs_fail_error(L, error);
+                return fs_fail_sync(L, error);
             }
             return push(L);
         }
@@ -1313,7 +1329,7 @@ namespace halite
             Error error;
             if (!list_path_impl(path, recursive, details, *result, error))
             {
-                return fs_fail_error(L, error);
+                return fs_fail_sync(L, error);
             }
             return push(L);
         }
@@ -1358,7 +1374,7 @@ namespace halite
             Error error;
             if (!mkdir_impl(path, parents, error))
             {
-                return fs_fail_error(L, error);
+                return fs_fail_sync(L, error);
             }
             *result = true;
             return push(L);
@@ -1406,7 +1422,7 @@ namespace halite
             Error error;
             if (!remove_impl(path, recursive, missing_ok, error))
             {
-                return fs_fail_error(L, error);
+                return fs_fail_sync(L, error);
             }
             *result = true;
             return push(L);
@@ -1453,7 +1469,7 @@ namespace halite
             Error error;
             if (!rename_impl(old_path, new_path, overwrite, error))
             {
-                return fs_fail_error(L, error);
+                return fs_fail_sync(L, error);
             }
             *result = true;
             return push(L);
@@ -1504,7 +1520,7 @@ namespace halite
             Error error;
             if (!copy_impl(source, destination, overwrite, recursive, create_parents, nullptr, error))
             {
-                return fs_fail_error(L, error);
+                return fs_fail_sync(L, error);
             }
             *result = true;
             return push(L);
@@ -1551,7 +1567,7 @@ namespace halite
             Error error;
             if (!truncate_impl(path, target, error))
             {
-                return fs_fail_error(L, error);
+                return fs_fail_sync(L, error);
             }
             *result = true;
             return push(L);
@@ -1593,7 +1609,7 @@ namespace halite
             Error error;
             if (!temp_path_impl(dir, directory, *result, error))
             {
-                return fs_fail_error(L, error);
+                return fs_fail_sync(L, error);
             }
             return push(L);
         }
@@ -1708,7 +1724,7 @@ namespace halite
             std::string value;
             if (!get_string_arg(L, 1, value))
             {
-                return fs_fail(L, "invalid_argument", "path must be a string");
+                return fs_error(L, "invalid_argument", "path must be a string");
             }
             std::string result;
             bool first = true;
@@ -1745,7 +1761,7 @@ namespace halite
             std::string value;
             if (!get_string_arg(L, 1, value))
             {
-                return fs_fail(L, "invalid_argument", "path must be a string");
+                return fs_error(L, "invalid_argument", "path must be a string");
             }
             fs::path canonical;
             Error error;
@@ -1764,7 +1780,7 @@ namespace halite
             std::string path_text;
             if (!get_string_arg(L, 1, root_text) || root_text.empty() || !get_string_arg(L, 2, path_text) || path_text.empty())
             {
-                return fs_fail(L, "invalid_argument", "root and path must be non-empty strings");
+                return fs_error(L, "invalid_argument", "root and path must be non-empty strings");
             }
             fs::path root_path;
             fs::path candidate_path;
@@ -1787,7 +1803,7 @@ namespace halite
                 std::string part;
                 if (!get_string_arg(L, i, part))
                 {
-                    return fs_fail(L, "invalid_argument", "path segments must be strings");
+                    return fs_error(L, "invalid_argument", "path segments must be strings");
                 }
                 if (part.empty())
                 {
@@ -1819,7 +1835,7 @@ namespace halite
             std::string value;
             if (!get_string_arg(L, 1, value))
             {
-                return fs_fail(L, "invalid_argument", "path must be a string");
+                return fs_error(L, "invalid_argument", "path must be a string");
             }
             Error error;
             fs::path path;
@@ -1837,7 +1853,7 @@ namespace halite
             std::string value;
             if (!get_string_arg(L, 1, value))
             {
-                return fs_fail(L, "invalid_argument", "path must be a string");
+                return fs_error(L, "invalid_argument", "path must be a string");
             }
             Error error;
             fs::path path;
@@ -1861,7 +1877,7 @@ namespace halite
             std::string value;
             if (!get_string_arg(L, 1, value))
             {
-                return fs_fail(L, "invalid_argument", "path must be a string");
+                return fs_error(L, "invalid_argument", "path must be a string");
             }
             Error error;
             fs::path path;
@@ -1878,7 +1894,7 @@ namespace halite
             std::string value;
             if (!read_path_arg(L, 1, value))
             {
-                return fs_fail(L, "invalid_argument", "path must be a non-empty string");
+                return fs_error(L, "invalid_argument", "path must be a non-empty string");
             }
             Error error;
             fs::path path;
@@ -1901,7 +1917,7 @@ namespace halite
             std::string value;
             if (!read_path_arg(L, 1, value))
             {
-                return fs_fail(L, "invalid_argument", "path must be a non-empty string");
+                return fs_error(L, "invalid_argument", "path must be a non-empty string");
             }
             Error error;
             fs::path path;
@@ -1919,7 +1935,7 @@ namespace halite
             std::string value;
             if (!get_string_arg(L, 1, value))
             {
-                return fs_fail(L, "invalid_argument", "path must be a string");
+                return fs_error(L, "invalid_argument", "path must be a string");
             }
             Error error;
             fs::path path;

@@ -35,16 +35,18 @@ namespace halite
         using Error = file_detail::Error;
         using PushFn = std::function<int(lua_State*)>;
 
-        int fs_fail(lua_State* L, const std::string& code, const std::string& message)
+        int fs_fail(lua_State* L, const std::string& code, const std::string&)
         {
             lua_pushnil(L);
-            push_error_table(L, code.c_str(), message, "fs");
+            lua_pushlstring(L, code.data(), code.size());
             return 2;
         }
 
         int fs_fail_error(lua_State* L, const Error& error)
         {
-            return fs_fail(L, error.code, error.message);
+            lua_pushnil(L);
+            push_error_table(L, error.code.c_str(), error.message, "fs");
+            return 2;
         }
 
         int fail_options(lua_State* L, OpOptions& options, const std::string& message)
@@ -103,7 +105,7 @@ namespace halite
             std::shared_ptr<OperationState> state = make_operation(L, "fs", options, std::move(push));
             if (!state)
             {
-                return fs_fail(L, "closed", "runtime is closed");
+                return fs_fail(L, "no runtime", "no runtime");
             }
             std::string code;
             std::string message;

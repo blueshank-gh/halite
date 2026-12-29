@@ -1048,16 +1048,28 @@ namespace halite
             return result;
         }
 
-        int kv_fail(lua_State* L, const std::string& code, const std::string& message)
+        int kv_fail(lua_State* L, const std::string& code, const std::string&)
         {
             lua_pushnil(L);
-            push_error_table(L, code.c_str(), message, "kv");
+            lua_pushlstring(L, code.data(), code.size());
             return 2;
         }
 
         int kv_fail_error(lua_State* L, const Error& error)
         {
-            return kv_fail(L, error.code, error.message);
+            lua_pushnil(L);
+            push_error_table(L, error.code.c_str(), error.message, "kv");
+            return 2;
+        }
+
+        int kv_fail_sync(lua_State* L, const Error& error)
+        {
+            if (error.code == "invalid_argument" || error.code == "closed" || error.code == "read_only" || error.code == "too_large"
+                || error.code == "queue_full")
+            {
+                return kv_fail(L, error.code, error.message);
+            }
+            return kv_fail_error(L, error);
         }
 
         bool get_string_arg(lua_State* L, int index, std::string& out)
@@ -1192,7 +1204,7 @@ namespace halite
             std::shared_ptr<OperationState> state = make_operation(L, "kv", options, std::move(push));
             if (!state)
             {
-                return kv_fail(L, "closed", "runtime is closed");
+                return kv_fail(L, "no runtime", "no runtime");
             }
             std::string code;
             std::string message;
@@ -1304,7 +1316,7 @@ namespace halite
             Error error;
             if (!store->get(key, result->value, result->found, error))
             {
-                return kv_fail_error(L, error);
+                return kv_fail_sync(L, error);
             }
             return push(L);
         }
@@ -1350,7 +1362,7 @@ namespace halite
             Error error;
             if (!store->set(key, value, error))
             {
-                return kv_fail_error(L, error);
+                return kv_fail_sync(L, error);
             }
             *result = true;
             return push(L);
@@ -1400,7 +1412,7 @@ namespace halite
             Error error;
             if (!store->erase(key, result->removed, error))
             {
-                return kv_fail_error(L, error);
+                return kv_fail_sync(L, error);
             }
             return push(L);
         }
@@ -1442,7 +1454,7 @@ namespace halite
             Error error;
             if (!store->has(key, *result, error))
             {
-                return kv_fail_error(L, error);
+                return kv_fail_sync(L, error);
             }
             return push(L);
         }
@@ -1502,7 +1514,7 @@ namespace halite
             Error error;
             if (!store->keys(prefix, has_limit, limit, *result, error))
             {
-                return kv_fail_error(L, error);
+                return kv_fail_sync(L, error);
             }
             return push(L);
         }
@@ -1565,7 +1577,7 @@ namespace halite
             Error error;
             if (!store->entries(prefix, has_limit, limit, *result, error))
             {
-                return kv_fail_error(L, error);
+                return kv_fail_sync(L, error);
             }
             return push(L);
         }
@@ -1603,7 +1615,7 @@ namespace halite
             Error error;
             if (!store->count(*result, error))
             {
-                return kv_fail_error(L, error);
+                return kv_fail_sync(L, error);
             }
             return push(L);
         }
@@ -1639,7 +1651,7 @@ namespace halite
             Error error;
             if (!store->clear(error))
             {
-                return kv_fail_error(L, error);
+                return kv_fail_sync(L, error);
             }
             *result = true;
             return push(L);
@@ -1676,7 +1688,7 @@ namespace halite
             Error error;
             if (!store->sync(error))
             {
-                return kv_fail_error(L, error);
+                return kv_fail_sync(L, error);
             }
             *result = true;
             return push(L);
@@ -1713,7 +1725,7 @@ namespace halite
             Error error;
             if (!store->compact(error))
             {
-                return kv_fail_error(L, error);
+                return kv_fail_sync(L, error);
             }
             *result = true;
             return push(L);
@@ -1760,7 +1772,7 @@ namespace halite
             Error error;
             if (!validate_key(key, error) || !validate_value(value, error))
             {
-                return kv_fail_error(L, error);
+                return kv_fail_sync(L, error);
             }
             const std::size_t needed = 9 + key.size() + value.size();
             if (state->ops.size() >= k_max_batch_ops || state->bytes + needed > k_max_frame_payload)
@@ -1788,7 +1800,7 @@ namespace halite
             Error error;
             if (!validate_key(key, error))
             {
-                return kv_fail_error(L, error);
+                return kv_fail_sync(L, error);
             }
             const std::size_t needed = 9 + key.size();
             if (state->ops.size() >= k_max_batch_ops || state->bytes + needed > k_max_frame_payload)
@@ -1867,7 +1879,7 @@ namespace halite
             Error error;
             if (!store->commit_batch(ops, error))
             {
-                return kv_fail_error(L, error);
+                return kv_fail_sync(L, error);
             }
             *result = true;
             return push(L);

@@ -72,7 +72,7 @@ namespace halite
             std::shared_ptr<OperationState> state = make_operation(L, "compression", options, std::move(push));
             if (!state)
             {
-                return compression_fail(L, "closed", "runtime is closed");
+                return compression_fail(L, "no runtime", "no runtime");
             }
             std::string code;
             std::string message;

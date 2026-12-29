@@ -34,9 +34,9 @@ stat = assert(fs.stat(source))
 assert(stat.read_only == false)
 
 local bad, err = fs.chmod(source, -1)
-assert(bad == nil and err.code == "invalid_argument" and err.module == "fs")
+assert(bad == nil and err == "invalid_argument")
 bad, err = fs.chmod(source, 4096)
-assert(bad == nil and err.code == "invalid_argument")
+assert(bad == nil and err == "invalid_argument")
 
 assert(fs.hardlink(source, linked) == true)
 assert(fs.remove(source) == true)

@@ -250,16 +250,27 @@ namespace halite
             return SqliteError{ sqlite_code_name(rc), message };
         }
 
-        int sqlite_fail(lua_State* L, const std::string& code, const std::string& message)
+        int sqlite_fail(lua_State* L, const std::string& code, const std::string&)
         {
             lua_pushnil(L);
-            push_error_table(L, code.c_str(), message, "sqlite");
+            lua_pushlstring(L, code.data(), code.size());
             return 2;
         }
 
         int sqlite_fail_error(lua_State* L, const SqliteError& error)
         {
-            return sqlite_fail(L, error.code, error.message);
+            lua_pushnil(L);
+            push_error_table(L, error.code.c_str(), error.message, "sqlite");
+            return 2;
+        }
+
+        int sqlite_fail_sync(lua_State* L, const SqliteError& error)
+        {
+            if (error.code == "invalid_argument" || error.code == "closed" || error.code == "queue_full")
+            {
+                return sqlite_fail(L, error.code, error.message);
+            }
+            return sqlite_fail_error(L, error);
         }
 
         bool get_string_arg(lua_State* L, int index, std::string& out)
@@ -291,8 +302,16 @@ namespace halite
             }
             if (type == LUA_TNUMBER)
             {
-                const double value = static_cast<double>(lua_tonumber(L, index));
                 out = SqlValue{};
+#if defined(DYN_SOL_USE_LUA53) || defined(DYN_SOL_USE_LUA54) || defined(DYN_SOL_USE_LUA55)
+                if (lua_isinteger(L, index))
+                {
+                    out.type = SqlValue::Type::Integer;
+                    out.integer = static_cast<std::int64_t>(lua_tointeger(L, index));
+                    return true;
+                }
+#endif
+                const double value = static_cast<double>(lua_tonumber(L, index));
                 if (std::isfinite(value) && std::floor(value) == value && value >= -9223372036854775808.0 && value < 9223372036854775808.0)
                 {
                     out.type = SqlValue::Type::Integer;
@@ -464,7 +483,7 @@ namespace halite
 
         bool is_sql_option_key(const std::string& key)
         {
-            return key == "async" || key == "on_complete" || key == "on_error" || key == "row_mode" || key == "max_rows";
+            return key == "async" || key == "on_response" || key == "on_error" || key == "row_mode" || key == "max_rows";
         }
 
         bool is_sql_options_table(lua_State* L, int index)
@@ -1313,7 +1332,7 @@ namespace halite
             std::shared_ptr<OperationState> state = make_operation(L, "sqlite", options, std::move(push));
             if (!state)
             {
-                return sqlite_fail(L, "closed", "runtime is closed");
+                return sqlite_fail(L, "no runtime", "no runtime");
             }
             std::string code;
             std::string message;
@@ -1398,7 +1417,7 @@ namespace halite
             SqliteError error;
             if (!db->exec(sql, nullptr, error))
             {
-                return sqlite_fail_error(L, error);
+                return sqlite_fail_sync(L, error);
             }
             *result = true;
             return push(L);
@@ -1461,7 +1480,7 @@ namespace halite
             SqliteError error;
             if (!db->query(sql, params, call_options.max_rows, *result, nullptr, error))
             {
-                return sqlite_fail_error(L, error);
+                return sqlite_fail_sync(L, error);
             }
             return push(L);
         }
@@ -1522,7 +1541,7 @@ namespace halite
             SqliteError error;
             if (!db->run(sql, params, *result, nullptr, error))
             {
-                return sqlite_fail_error(L, error);
+                return sqlite_fail_sync(L, error);
             }
             return push(L);
         }
@@ -1542,13 +1561,13 @@ namespace halite
                 error = {};
                 if (!db->check_open(error))
                 {
-                    return sqlite_fail_error(L, error);
+                    return sqlite_fail_sync(L, error);
                 }
                 sqlite3* handle = db->handle.load();
                 sqlite3_stmt* statement = nullptr;
                 if (!prepare_single_statement(handle, sql, statement, error))
                 {
-                    return sqlite_fail_error(L, error);
+                    return sqlite_fail_sync(L, error);
                 }
                 state = std::make_shared<StatementState>();
                 state->db = db;
@@ -1700,7 +1719,7 @@ namespace halite
             SqliteError error;
             if (!statement_query(*state, params, call_options.max_rows, *result, nullptr, error))
             {
-                return sqlite_fail_error(L, error);
+                return sqlite_fail_sync(L, error);
             }
             return push(L);
         }
@@ -1756,7 +1775,7 @@ namespace halite
             SqliteError error;
             if (!statement_run(*state, params, *result, nullptr, error))
             {
-                return sqlite_fail_error(L, error);
+                return sqlite_fail_sync(L, error);
             }
             return push(L);
         }

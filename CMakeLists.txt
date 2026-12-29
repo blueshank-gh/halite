@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.25)
 
-project(halite VERSION 0.1.0 LANGUAGES C CXX)
-set(HALITE_VERSION "0.1.0-pre")
+project(halite VERSION 0.1.1 LANGUAGES C CXX)
+set(HALITE_VERSION "0.1.1-pre")
 
 option(HALITE_STATIC_STDLIB "Link the GNU C++ runtime and libgcc statically into the module." ON)
 option(HALITE_MSVC_STATIC_RUNTIME "Link the MSVC C runtime statically (/MT). Keep this ON when the host process was built against the static CRT; mixing CRTs across the module boundary is unsafe." ON)
