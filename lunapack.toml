@@ -10,6 +10,13 @@ module = "halite"
 entry_symbol = "luaopen_halite"
 abi_contract = 1
 
+[docs]
+root = "wiki"
+index = "Home.md"
+sidebar = "_Sidebar.md"
+git = "https://github.com/blueshank-gh/halite.wiki.git"
+rev = "411ee9a543c491a94f76433fac74302754da83fd"
+
 [source]
 kind = "repo"
 
